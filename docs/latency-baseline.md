@@ -85,3 +85,40 @@ The intervals above measure the **mock**, so they are only meaningful as a fixed
 `stopReason`), `notify` (`sessionUpdate`: `agent_message_chunk` / `agent_thought_chunk`), `cancelled`,
 and `exit`. Prompt text is logged for the tests' assertions; credential values never are — only
 `has_gh_token: true/false`, which `test_log_records_sizes_and_never_the_credentials` pins.
+
+## ACP-02: the resident transport (opt-in)
+
+`HERMES_DEVIN_ACP_RESIDENT=1` keeps one `devin acp` child alive across turns: the process spawn and
+the `initialize` handshake happen once, and every turn still opens its own `session/new`. Unset (the
+default) keeps Hermes' stateless spawn-per-turn path, so a bad interaction is one environment
+variable away from being rolled back. Session reuse is **not** part of this step — ACP-03 owns it.
+
+The same three turns measured with the same method:
+
+| | stateless (default) | resident |
+|---|---|---|
+| spawn | 3 | **1** |
+| initialize | 3 | **1** |
+| session/new | 3 | 3 |
+| session/set_config_option | 3 | 3 |
+| session/prompt | 3 | 3 |
+| `prompt_to_completion` p50 | 21.6 ms | 16.7 ms |
+
+Read that as a structural result, not a speed-up: the mock is the instrument, so the 5 ms drop is
+the removed spawn+handshake overhead of the *fake* CLI, not of Devin. What is proven is that the
+two fixed costs per turn are gone and everything else is unchanged. The real-CLI comparison stays
+with issue #7.
+
+Notes that the implementation makes explicit:
+
+- **What a process may serve.** The compatibility key is command, spawn arguments (so the selected
+  model, which is appended as `--model`), workspace cwd, and the account-bearing environment
+  (`HOME`/`USERPROFILE`/`APPDATA`/`XDG_*`/`DEVIN*`). A different model, workspace or account gets its
+  own process instead of inheriting someone else's session.
+- **Turns serialise.** Sessions share one wire, so one lock covers a whole turn. Concurrency policy
+  (wait limits, isolation between conversations) is ACP-05's scope.
+- **Shutdown.** The resident child stays registered in Hermes' `_active_processes`, so Hermes' own
+  `client.close()` terminates it; the registry also drops dead connections on next use and an
+  `atexit` hook reaps anything left behind.
+- **Measurement.** In a resident process the spawn/initialize intervals belong to the first turn
+  only; the aggregator consumes them once and reports `n=1` rather than re-attributing them.

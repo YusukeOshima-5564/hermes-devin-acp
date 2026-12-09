@@ -16,7 +16,7 @@ Behaviour knobs (all optional; the default is one plain chunk and no delay)::
     FAKE_DEVIN_CHUNKS=3             agent_message_chunk notifications; the texts concatenate
     FAKE_DEVIN_THOUGHT_CHUNKS=2     agent_thought_chunk notifications, sent before the message
     FAKE_DEVIN_CHUNK_DELAY_MS=20    sleep before each notification and before the result
-    FAKE_DEVIN_TOOL_CALL='{"name": "shell", "arguments": {"command": "ls"}}'
+    FAKE_DEVIN_TOOL_CALL='{"function": {"name": "shell", "arguments": {"command": "ls"}}}'
                                     the message text becomes a ``<tool_call>`` block instead
     FAKE_DEVIN_PROMPT_ERROR=rpc     answer session/prompt with a JSON-RPC error
     FAKE_DEVIN_PROMPT_ERROR=exit    die mid-prompt, the way a crashing CLI does

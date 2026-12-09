@@ -76,42 +76,47 @@ def _ms(seconds: float | None) -> float | None:
 
 
 def _requests(events: list[dict]) -> list[dict]:
-    """One row per ``session/prompt`` the mock answered, with its intervals and byte counts."""
+    """One row per answered ``session/prompt``, with its intervals and byte counts.
+
+    The handshake timestamps are consumed by the first prompt that follows them, so a process
+    that serves several turns (the resident transport) reports the spawn/initialize intervals
+    once and leaves them empty for the later turns, instead of attributing them again.
+    """
     rows: list[dict] = []
     for pid in dict.fromkeys(event.get("pid") for event in events):
         group = [event for event in events if event.get("pid") == pid]
         started = next((event["t"] for event in group if event.get("kind") == "process"), None)
-        answered: dict[str, float] = {}
-        for event in group:
-            if event.get("kind") == "rpc_out" and event.get("method") in COUNTED_METHODS:
-                answered.setdefault(str(event.get("rid")), event["t"])
-        session_ids: list[str] = []
+        initialize_in = initialize_answered = session_new_in = session_new_answered = None
         pending: dict | None = None
         for event in group:
             kind, method = event.get("kind"), event.get("method")
-            session_id = event.get("sessionId")
-            if session_id and session_id not in session_ids:
-                session_ids.append(session_id)
-            if kind == "rpc_in" and method == "session/prompt":
+            if kind == "rpc_in" and method == "initialize":
+                initialize_in, initialize_answered = event["t"], None
+            elif kind == "rpc_out" and method == "initialize":
+                initialize_answered = event["t"]
+            elif kind == "rpc_in" and method == "session/new":
+                session_new_in, session_new_answered = event["t"], None
+            elif kind == "rpc_out" and method == "session/new":
+                session_new_answered = event["t"]
+            elif kind == "rpc_in" and method == "session/prompt":
                 pending = {
                     "pid": pid,
-                    "sessionId": session_id or (session_ids[-1] if session_ids else ""),
+                    "sessionId": event.get("sessionId") or "",
                     "prompt_rid": event.get("rid"),
                     "started": event["t"],
-                    "initialize_in": next((e["t"] for e in group
-                                           if e.get("kind") == "rpc_in" and e.get("method") == "initialize"), None),
-                    "initialize_answered": next((e["t"] for e in group if e.get("kind") == "rpc_out"
-                                                 and e.get("method") == "initialize"), None),
-                    "session_new_in": next((e["t"] for e in group if e.get("kind") == "rpc_in"
-                                            and e.get("method") == "session/new"), None),
-                    "session_new_answered": next((e["t"] for e in group if e.get("kind") == "rpc_out"
-                                                  and e.get("method") == "session/new"), None),
                     "first_thought": None,
                     "first_message": None,
-                    "completed": answered.get(str(event.get("rid"))),
-                    "bytes_in": 0,
+                    "completed": None,
+                    "bytes_in": int(event.get("bytes") or 0),
                     "bytes_out": 0,
+                    "spawn_to_initialize": None if started is None or initialize_in is None
+                    else initialize_in - started,
+                    "initialize_to_session_new": None if initialize_answered is None or session_new_in is None
+                    else session_new_in - initialize_answered,
+                    "session_new_to_prompt": None if session_new_answered is None
+                    else event["t"] - session_new_answered,
                 }
+                initialize_in = initialize_answered = session_new_in = session_new_answered = None
             elif pending is not None and kind == "notify":
                 if event.get("sessionUpdate") == "agent_thought_chunk" and pending["first_thought"] is None:
                     pending["first_thought"] = event["t"]
@@ -120,18 +125,11 @@ def _requests(events: list[dict]) -> list[dict]:
                 pending["bytes_out"] += int(event.get("bytes") or 0)
             elif pending is not None and kind == "rpc_in":
                 pending["bytes_in"] += int(event.get("bytes") or 0)
-            if pending is not None and pending.get("completed") is not None and kind == "rpc_out" \
-                    and str(event.get("rid")) == str(pending.get("prompt_rid")):
+            elif pending is not None and kind == "rpc_out" and str(event.get("rid")) == str(pending["prompt_rid"]):
+                pending["completed"] = event["t"]
                 pending["bytes_out"] += int(event.get("bytes") or 0)
                 rows.append({
-                    **{key: value for key, value in pending.items() if key != "started"},
-                    "spawn_to_initialize": None if started is None or pending["initialize_in"] is None
-                    else pending["initialize_in"] - started,
-                    "initialize_to_session_new": None if pending["initialize_answered"] is None
-                    or pending["session_new_in"] is None
-                    else pending["session_new_in"] - pending["initialize_answered"],
-                    "session_new_to_prompt": None if pending["session_new_answered"] is None
-                    else pending["started"] - pending["session_new_answered"],
+                    **{key: value for key, value in pending.items() if key not in {"started", "completed"}},
                     "prompt_to_first_thought": None if pending["first_thought"] is None
                     else pending["first_thought"] - pending["started"],
                     "prompt_to_first_message": None if pending["first_message"] is None
@@ -141,7 +139,6 @@ def _requests(events: list[dict]) -> list[dict]:
                 })
                 pending = None
     return rows
-
 
 def summarize(events: Iterable[dict]) -> dict:
     """Counts, byte totals, per-request rows, and the p50/p95 of every measured interval."""

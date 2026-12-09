@@ -22,6 +22,7 @@ from __future__ import annotations
 
 import os
 import shutil
+import sys
 import time
 
 import pytest
@@ -130,3 +131,32 @@ def _events(fake_devin) -> list[dict]:
     from tests.acp_measure import read_events
 
     return read_events(fake_devin.log)
+
+def test_resident_process_removes_the_spawn_and_initialize_cost(providers, fake_devin, tmp_path, monkeypatch):
+    """ACP-02 measured with the same method: the same three turns, one process instead of three."""
+    monkeypatch.setenv("FAKE_DEVIN_CHUNKS", str(CHUNKS))
+    monkeypatch.setenv("FAKE_DEVIN_CHUNK_DELAY_MS", "5")
+    monkeypatch.setenv("HERMES_DEVIN_ACP_RESIDENT", "1")
+    profile, client = _client(providers, tmp_path)
+    try:
+        for turn in range(TURNS):
+            response = client.chat.completions.create(
+                model="claude-opus-medium",
+                messages=[{"role": "user", "content": f"ping {turn}"}],
+                timeout=60,
+            )
+            assert response.choices[0].message.content == "pong from claude-opus-medium"
+        summary = summarize(_events(fake_devin))
+        print("\nresident:\n" + render(summary))
+
+        assert summary["counts"]["spawn"] == 1, "one process serves every turn"
+        assert summary["counts"]["initialize"] == 1
+        assert summary["counts"]["session/new"] == TURNS, "sessions are still per turn (ACP-03)"
+        assert summary["counts"]["session/prompt"] == TURNS
+        assert len(summary["sessions"]) == TURNS
+        # One handshake for the whole process, so the spawn/initialize intervals belong to the
+        # first turn only and are not re-attributed to the later ones.
+        assert summary["intervals"]["spawn_to_initialize"]["n"] == 1
+    finally:
+        sys.modules[type(profile).__module__].close_residents()
+        client.close()

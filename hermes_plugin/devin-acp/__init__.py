@@ -8,8 +8,13 @@ Authentication stays inside the official Devin CLI.
 
 from __future__ import annotations
 
+import atexit
+import collections
+import contextlib
+import itertools
 import json
 import os
+import queue
 import re
 import shutil
 import subprocess
@@ -243,6 +248,190 @@ def with_model_flag(args: list[str], model: str) -> list[str]:
     return [*args, "--model", model]
 
 
+RESIDENT_ENV_VAR = "HERMES_DEVIN_ACP_RESIDENT"
+RESIDENT_INIT_TIMEOUT_SECONDS = 30.0
+#: ACP v1 handshake, kept local so the plugin depends on no private Hermes constant.
+INITIALIZE_PARAMS: dict[str, Any] = {
+    "protocolVersion": 1,
+    "clientCapabilities": {"fs": {"readTextFile": True, "writeTextFile": True}},
+    "clientInfo": {"name": "hermes-agent", "title": "Hermes Agent", "version": "0.0.0"},
+}
+_AUTH_ENV_NAMES = ("HOME", "USERPROFILE", "APPDATA", "LOCALAPPDATA", "XDG_CONFIG_HOME", "XDG_DATA_HOME")
+
+
+def resident_enabled() -> bool:
+    """The resident transport is opt-in: unset keeps Hermes' spawn-per-turn path."""
+    return os.getenv(RESIDENT_ENV_VAR, "").strip().lower() in {"1", "true", "yes", "on"}
+
+
+def _auth_fingerprint() -> tuple[tuple[str, str], ...]:
+    """The environment that decides which Devin account a child authenticates as."""
+    return tuple((name, os.environ.get(name, "")) for name in _AUTH_ENV_NAMES) + tuple(
+        sorted((key, value) for key, value in os.environ.items() if key.startswith("DEVIN"))
+    )
+
+
+def resident_key(client: Any, *, include_args: bool = True) -> tuple[Any, ...]:
+    """Everything a resident process may not share: command, spawn args (so the model), cwd, account."""
+    args = tuple(client._acp_args) if include_args else ()
+    return (client._acp_command, args, client._acp_cwd, _auth_fingerprint())
+
+
+def _decode_frame(line: str) -> dict[str, Any]:
+    try:
+        return json.loads(line)
+    except ValueError:
+        return {"raw": line.rstrip("\n")}
+
+
+def _pump(stream: Any, sink: Any) -> None:
+    for line in stream or ():
+        sink(line)
+
+
+class ResidentACPConnection:
+    """One long-lived ``devin acp`` child: spawned and initialized once, then reused.
+
+    Every turn still opens its own ``session/new``; this class removes only the process start
+    and the ``initialize`` handshake, so the effect of residency is measurable apart from
+    session reuse (ACP-03). Turns serialise on one lock because they share one wire.
+    """
+
+    def __init__(self, client: Any) -> None:
+        self.client = client
+        self.key = resident_key(client)
+        self.proc = client._spawn()
+        self._inbox: queue.Queue[dict[str, Any]] = queue.Queue()
+        self._stderr_tail: collections.deque[str] = collections.deque(maxlen=40)
+        self._ids = itertools.count(1)
+        self._turn_lock = threading.Lock()
+        for stream, sink in (
+            (self.proc.stdout, lambda line: self._inbox.put(_decode_frame(line))),
+            (self.proc.stderr, lambda line: self._stderr_tail.append(line.rstrip("\n"))),
+        ):
+            threading.Thread(target=_pump, args=(stream, sink), daemon=True).start()
+        with client._active_process_lock:
+            client._active_processes.add(self.proc)
+            client.is_closed = False
+        self.request(
+            "initialize",
+            INITIALIZE_PARAMS,
+            deadline=time.monotonic() + RESIDENT_INIT_TIMEOUT_SECONDS,
+        )
+
+    # -- lifecycle ------------------------------------------------------
+    def alive(self) -> bool:
+        return self.proc.poll() is None
+
+    @contextlib.contextmanager
+    def turn(self, deadline: float):
+        """Hold the process for one turn: sessions share the wire, so turns serialise."""
+        remaining = deadline - time.monotonic()
+        if remaining <= 0 or not self._turn_lock.acquire(timeout=remaining):
+            raise TimeoutError(f"Timed out waiting for the resident {self.client.label} process.")
+        try:
+            if not self.alive():
+                raise RuntimeError(f"{self.client.label} resident process exited before the turn.")
+            yield self
+        finally:
+            self._turn_lock.release()
+
+    def close(self) -> None:
+        with self.client._active_process_lock:
+            self.client._active_processes.discard(self.proc)
+            if not self.client._active_processes:
+                self.client.is_closed = True
+        self.client._terminate_process(self.proc)
+
+    # -- wire -----------------------------------------------------------
+    def request(
+        self,
+        method: str,
+        params: dict[str, Any],
+        *,
+        deadline: float,
+        text_parts: list[str] | None = None,
+        reasoning_parts: list[str] | None = None,
+        allow_file_requests: bool = True,
+    ) -> Any:
+        """Send one request and return its result, consuming the notifications it triggers."""
+        request_id = next(self._ids)
+        try:
+            self.proc.stdin.write(json.dumps({"jsonrpc": "2.0", "id": request_id, "method": method, "params": params}) + "\n")
+            self.proc.stdin.flush()
+        except OSError as exc:  # the CLI stopped reading: EPIPE, or EINVAL on a Windows pipe
+            if not isinstance(exc, BrokenPipeError) and getattr(exc, "errno", None) != 22:
+                raise
+            with contextlib.suppress(subprocess.TimeoutExpired):
+                self.proc.wait(timeout=5)
+            if self.proc.poll() is None:
+                raise
+        while time.monotonic() < deadline and self.proc.poll() is None:
+            try:
+                message = self._inbox.get(timeout=0.1)
+            except queue.Empty:
+                continue
+            if self.client._handle_server_message(
+                message, process=self.proc, cwd=self.client._acp_cwd, text_parts=text_parts,
+                reasoning_parts=reasoning_parts, allow_file_requests=allow_file_requests,
+            ) or message.get("id") != request_id:
+                continue
+            if "error" in message:
+                raise RuntimeError(self.client._request_error(method, message.get("error") or {}))
+            return message.get("result")
+        if self.proc.poll() is not None:
+            stderr_text = "\n".join(self._stderr_tail).strip()
+            if (vendor_error := self.client.early_exit_error(stderr_text)) is not None:
+                raise RuntimeError(vendor_error)
+            raise RuntimeError(
+                f"{self.client.label} process exited early: {stderr_text or f'exit code {self.proc.returncode}'}"
+            )
+        raise TimeoutError(f"Timed out waiting for {self.client.label} response to {method}.")
+
+
+_residents: dict[tuple[Any, ...], ResidentACPConnection] = {}
+_residents_lock = threading.Lock()
+
+
+def resident_for(client: Any) -> ResidentACPConnection:
+    """The live resident process for this client's compatibility key, spawned on first use."""
+    key = resident_key(client)
+    with _residents_lock:
+        for stale in [known for known, connection in _residents.items() if not connection.alive()]:
+            _residents.pop(stale).close()
+        connection = _residents.get(key)
+        if connection is None:
+            connection = ResidentACPConnection(client)
+            _residents[key] = connection
+        return connection
+
+
+def close_residents(client: Any | None = None) -> int:
+    """Terminate resident processes — those of one client, or every one. Returns the count."""
+    with _residents_lock:
+        if client is None:
+            doomed = list(_residents.items())
+        else:
+            scope = resident_key(client, include_args=False)
+            doomed = [
+                (key, connection) for key, connection in _residents.items()
+                if (key[0], key[2], key[3]) == (scope[0], scope[2], scope[3])
+            ]
+        for key, connection in doomed:
+            _residents.pop(key, None)
+            connection.close()
+        return len(doomed)
+
+
+def resident_count() -> int:
+    """Live resident processes; used by the tests and by diagnostics."""
+    with _residents_lock:
+        return sum(1 for connection in _residents.values() if connection.alive())
+
+
+atexit.register(close_residents)
+
+
 class _RequestState(threading.local):
     model: str = ""
 
@@ -303,6 +492,48 @@ def client_class() -> type:
                 return super()._run_prompt(prompt_text, timeout_seconds=timeout_seconds, model=model, **kwargs)
             finally:
                 self._request_state.model = ""
+
+        @contextlib.contextmanager
+        def _session(self, timeout_seconds: float, *, allow_file_requests: bool = True):
+            """Stateless by default; ``HERMES_DEVIN_ACP_RESIDENT=1`` reuses one child process.
+
+            Residency removes the spawn and the ``initialize`` handshake per turn only: every
+            turn still opens its own ``session/new``, which is what ACP-03 replaces.
+            """
+            if not resident_enabled():
+                with super()._session(timeout_seconds, allow_file_requests=allow_file_requests) as pair:
+                    yield pair
+                return
+            connection = resident_for(self)
+            deadline = time.monotonic() + timeout_seconds
+            with connection.turn(deadline):
+                session = connection.request(
+                    "session/new",
+                    {"cwd": self._acp_cwd, "mcpServers": []},
+                    deadline=deadline,
+                    allow_file_requests=allow_file_requests,
+                ) or {}
+                if not str(session.get("sessionId") or "").strip():
+                    raise RuntimeError(f"{self.label} did not return a sessionId.")
+
+                def request(
+                    method: str,
+                    params: dict[str, Any],
+                    *,
+                    text_parts: list[str] | None = None,
+                    reasoning_parts: list[str] | None = None,
+                ) -> Any:
+                    return connection.request(
+                        method,
+                        params,
+                        deadline=deadline,
+                        text_parts=text_parts,
+                        reasoning_parts=reasoning_parts,
+                        allow_file_requests=allow_file_requests,
+                    )
+
+                yield session, request
+
 
     _client_class = DevinACPClient
     return DevinACPClient

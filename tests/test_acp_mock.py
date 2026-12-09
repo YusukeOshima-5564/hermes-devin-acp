@@ -136,13 +136,14 @@ def test_every_session_new_gets_a_fresh_session_id(fake_acp):
 
 
 def test_tool_call_text_reaches_the_client_unchanged(fake_acp):
-    cli = fake_acp(FAKE_DEVIN_TOOL_CALL='{"name": "shell", "arguments": {"command": "ls"}}')
+    call = '{"function": {"name": "shell", "arguments": {"command": "ls"}}}'
+    cli = fake_acp(FAKE_DEVIN_TOOL_CALL=call)
     cli.initialize()
     session = cli.new_session()
     _, notifications = cli.call("session/prompt", {"sessionId": session["sessionId"],
                                                   "prompt": [{"type": "text", "text": "run ls"}]})
     text = "".join(frame["params"]["update"]["content"]["text"] for frame in notifications)
-    assert text == '<tool_call>{"name": "shell", "arguments": {"command": "ls"}}</tool_call>'
+    assert text == f"<tool_call>{call}</tool_call>"
 
 
 def test_cancel_landing_mid_prompt_stops_the_turn(fake_acp):

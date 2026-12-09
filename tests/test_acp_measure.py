@@ -97,3 +97,32 @@ def test_render_quotes_the_counts_and_every_interval():
     table = render(summarize(process_log()))
     assert "spawn=1" in table and "session/prompt=1" in table
     assert "prompt_to_completion" in table and "60.0" in table
+
+def test_a_resident_process_reports_the_handshake_once(monkeypatch):
+    """One process, three sessions: spawn/initialize belong to the first turn only."""
+    events = [
+        event("process", 100.0),
+        event("rpc_in", 100.010, rid=1, method="initialize", bytes=80),
+        event("rpc_out", 100.012, rid=1, method="initialize", bytes=70),
+    ]
+    for index in range(3):
+        base = 100.020 + index
+        events += [
+            event("rpc_in", base, rid=10 + index, method="session/new", bytes=60),
+            event("rpc_out", base + 0.005, rid=10 + index, method="session/new", bytes=200, sessionId=f"s-{index}"),
+            event("rpc_in", base + 0.010, rid=20 + index, method="session/prompt", bytes=300, sessionId=f"s-{index}"),
+            event("notify", base + 0.020, sessionId=f"s-{index}", sessionUpdate="agent_message_chunk", bytes=90),
+            event("rpc_out", base + 0.030, rid=20 + index, method="session/prompt", bytes=40, sessionId=f"s-{index}"),
+        ]
+
+    summary = summarize(events)
+    rows = summary["requests"]
+    assert summary["counts"]["spawn"] == 1 and summary["counts"]["session/prompt"] == 3
+    assert [row["sessionId"] for row in rows] == ["s-0", "s-1", "s-2"]
+    assert rows[0]["spawn_to_initialize"] == pytest.approx(10.0)
+    assert rows[1]["spawn_to_initialize"] is None and rows[2]["spawn_to_initialize"] is None
+    assert rows[0]["initialize_to_session_new"] == pytest.approx(8.0)
+    assert rows[1]["initialize_to_session_new"] is None
+    assert all(row["session_new_to_prompt"] == pytest.approx(5.0) for row in rows)
+    assert summary["intervals"]["spawn_to_initialize"]["n"] == 1
+    assert summary["intervals"]["session_new_to_prompt"]["n"] == 3

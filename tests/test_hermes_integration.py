@@ -43,7 +43,11 @@ def test_strict_stubs_match_real_hermes_classes():
         assert callable(getattr(ProviderProfile, hook))
     for name in HERMES_ACP_CLIENT_ATTRIBUTES:
         assert hasattr(ACPClient, name), name
-    assert callable(ACPClient._run_prompt)
+    # The plugin drives these directly: the stateless path uses ``_run_prompt``; the resident
+    # transport (ACP-02) calls the others, so a rename upstream has to fail here, not at runtime.
+    for hook in ("_run_prompt", "_session", "_spawn", "_handle_server_message",
+                 "_request_error", "early_exit_error", "_terminate_process"):
+        assert callable(getattr(ACPClient, hook)), hook
 
 
 def test_plugin_is_discovered_and_registered(providers):
