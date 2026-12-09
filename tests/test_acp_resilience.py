@@ -159,12 +159,24 @@ def test_two_threads_never_share_one_session(client, fake_devin, monkeypatch):
 
 
 def test_idle_processes_are_reaped(client, fake_devin, monkeypatch):
+    """An idle process is closed and replaced on the next acquisition.
+
+    A short timeout kept for the whole turn was flaky on a slow runner: the fresh process could pass
+    the limit mid-turn and be reaped too, spawning a third. The limit is therefore short only for the
+    acquisition that does the reaping, which is the behaviour under test.
+    """
     instance, module, _control = client
     ask(instance, "warm up")
     assert module.resident_count() == 1
 
-    monkeypatch.setenv("HERMES_DEVIN_ACP_IDLE_TIMEOUT", "0.05")
     time.sleep(0.2)
+    calls = {"count": 0}
+
+    def short_then_long() -> float:
+        calls["count"] += 1
+        return 0.05 if calls["count"] == 1 else 900.0
+
+    monkeypatch.setattr(module, "idle_timeout_seconds", short_then_long)
     ask(instance, "after idling")
 
     assert module.resident_count() == 1, "the idle process is replaced, not accumulated"
