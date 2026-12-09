@@ -55,9 +55,7 @@ format in `render_delta`, pinned by a test against the real function. It fails
 loudly rather than silently, but it is real coupling. The measurement harness and the
 permission flag stand on their own if only part of this is interesting.
 
-**Status.** 154 tests, `ruff` clean, CI on ubuntu/macOS/Windows × Python 3.10–3.13
-plus `hermes-integration` against both `main` and `v0.23.2`. With no env var and no
-setting, argv, process count and prompt are unchanged.
+**Status.** It's on a branch if you'd like to skim it — [14 commits, 27 files](https://github.com/raffr85/hermes-devin-acp/compare/main...YusukeOshima-5564:upstream/opt-in-transport), with the [measurements here](https://github.com/YusukeOshima-5564/hermes-devin-acp/blob/upstream/opt-in-transport/docs/e2e-report.md). 154 tests, `ruff` clean, CI on ubuntu/macOS/Windows × Python 3.10–3.13 plus `hermes-integration` against both `main` and `v0.23.2`. With no env var and no setting, argv, process count and prompt are unchanged.
 
 **Questions.** Want any of this upstream? If yes, one PR with grouped commits or a
 few small ones — whichever is easier to review. The version bump is easy to drop.
@@ -92,9 +90,7 @@ few small ones — whichever is easier to review. The version bump is easy to dr
 しています（テストで実物と一致を固定）。静かに壊れるのではなく落ちる作りですが、
 結合なのは事実です。一部だけなら計測ハーネスと権限フラグは単独で成立します。
 
-**状態.** テスト154件通過、`ruff` クリーン、CIは ubuntu/macOS/Windows × Python
-3.10–3.13 と `main`／`v0.23.2` 双方の `hermes-integration`。環境変数も設定も
-なければ argv・プロセス数・送信内容は不変。
+**状態.** ブランチに上げてあります（[14コミット・27ファイル](https://github.com/raffr85/hermes-devin-acp/compare/main...YusukeOshima-5564:upstream/opt-in-transport)、[計測レポート](https://github.com/YusukeOshima-5564/hermes-devin-acp/blob/upstream/opt-in-transport/docs/e2e-report.md)）。テスト154件通過、`ruff` クリーン、CIは ubuntu/macOS/Windows × Python 3.10–3.13 と `main`／`v0.23.2` 双方の `hermes-integration`。環境変数も設定もなければ argv・プロセス数・送信内容は不変。
 
 **質問.** 上流に入れますか。入れるなら、コミットを分けた1本のPRか小さな連作か、
 レビューしやすいほうで。バージョン更新は外せます。

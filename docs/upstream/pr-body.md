@@ -61,6 +61,8 @@ The commits are grouped so they can be read one at a time:
 | `feat: stream session/update chunks to a caller that asks for them` | chunk forwarding |
 | `feat: real E2E harness, measurements and release prep` | `scripts/e2e_real.py`, report, docs |
 
+The branch is `upstream/opt-in-transport` on my fork — [full diff](https://github.com/raffr85/hermes-devin-acp/compare/main...YusukeOshima-5564:upstream/opt-in-transport).
+
 ## Verification
 
 - [x] `pytest -q` — 154 passed, 2 skipped (Windows, Hermes `1.0.0+251`)
