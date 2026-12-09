@@ -314,20 +314,33 @@ def _acp(argv: list[str]) -> int:
             else:
                 text = f"pong from {model}"
             thought_chunks = _split_into(f"thinking about {model}", thought_count) if thought_count > 0 else []
-            for piece in thought_chunks:
-                if delay and cancel is None:
-                    cancel = _await_cancelable(delay)
-                if cancel is not None:
-                    break
-                _notify(session_id, "agent_thought_chunk", piece, pid=pid)
-            for index, piece in enumerate(_split_into(text, chunk_count)):
+            message_chunks = _split_into(text, chunk_count)
+            pairs = [("agent_thought_chunk", piece) for piece in thought_chunks]
+            pairs += [("agent_message_chunk", piece) for piece in message_chunks]
+            if _control("interleave", ""):
+                # Alternate thought and message chunks, the way an agent that thinks while it writes does.
+                interleaved: list[tuple[str, str]] = []
+                for index in range(max(len(thought_chunks), len(message_chunks))):
+                    if index < len(thought_chunks):
+                        interleaved.append(("agent_thought_chunk", thought_chunks[index]))
+                    if index < len(message_chunks):
+                        interleaved.append(("agent_message_chunk", message_chunks[index]))
+                pairs = interleaved
+            if _control("empty_chunk", ""):
+                pairs.insert(0, ("agent_message_chunk", ""))
+            message_seen = 0
+            for kind, piece in pairs:
                 if cancel is not None:
                     break
                 if delay:
                     cancel = _await_cancelable(delay)
                     if cancel is not None:
                         break
-                _notify(session_id, "agent_message_chunk", piece, pid=pid)
+                _notify(session_id, kind, piece, pid=pid)
+                if kind != "agent_message_chunk" or not piece:
+                    continue
+                message_seen += 1
+                index = message_seen - 1
                 if crash_after and index + 1 >= crash_after:
                     _log({"kind": "exit", "t": time.time(), "pid": pid, "reason": "crash_after_chunk"})
                     return 1

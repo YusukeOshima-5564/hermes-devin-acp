@@ -138,6 +138,24 @@ the agent run commands and change files in the session's working directory with
 no confirmation** — use them only in a directory you would hand to a shell. To
 roll back, set the mode back to `normal` or unset the variable.
 
+### Streaming and reasoning
+
+Chunks are forwarded as the CLI sends them: `agent_message_chunk` becomes a
+`content` delta, `agent_thought_chunk` becomes a `reasoning_content` delta, and
+the last chunk carries the tool calls with no text — the text was already
+streamed, so nothing is shown twice. A response that is a tool call arrives as
+text (`<tool_call>{…}</tool_call>`), so the first text is held back until it is
+clear it is not one; a tool turn streams nothing and returns the parsed call.
+
+One limit belongs to Hermes, not to this provider: its `_should_stream()` treats
+`acp://` providers as non-streaming, so the Desktop surface still receives the
+whole answer at the end. This path serves callers that ask `stream=True`
+directly, and is what a Hermes change would switch on. Reasoning is only visible
+when the CLI sends `agent_thought_chunk`; when it does not, the answer simply has
+no `reasoning_content`, which is the honest report rather than an empty pane.
+`client.last_stream_timings` records the first message, the first thought and the
+completion, in seconds from the request.
+
 Hermes also has a say when Devin asks mid-turn (`session/request_permission`).
 By default Hermes answers `cancelled`, which is what this provider did before the
 setting existed. Opt in per kind, and the answer is `selected` only for those

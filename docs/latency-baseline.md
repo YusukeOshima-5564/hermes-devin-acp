@@ -287,3 +287,31 @@ handshake, one session instead of one each per turn).
 - Session reuse is conservative: tool-call turns continue only when the call ids
   match exactly, and anything unusual opens a fresh session. Correctness over
   cache-hit rate, as the epic requires.
+
+## Streaming (ACP-08)
+
+Gate, checked in this session rather than assumed: Hermes' `_should_stream()` returns `False` for
+any provider whose `base_url` starts with `acp://` (`agent/turn_api_call.py`), so the Desktop surface
+never asks this provider to stream, no matter what the plugin declares. Streaming was therefore
+implemented where it can work — a caller that passes `stream=True` directly — and the surface itself
+is left to an upstream change.
+
+Measured on the mock CLI (3 message chunks, 2 thought chunks, 20 ms per chunk), three turns in one
+resident process, one run each:
+
+| Turn | First thought | First message | Completion | Chunks |
+|---|---|---|---|---|
+| cold | 453 ms | 500 ms | 563 ms | 7 |
+| warm | 31 ms | 62 ms | 125 ms | 7 |
+| warm | 31 ms | 78 ms | 140 ms | 7 |
+
+The first delta reaches the consumer while the turn is still running: at that moment the fake CLI's
+log contains no `session/prompt` result, which is asserted in
+`tests/test_acp_streaming.py::test_the_first_chunk_arrives_before_the_turn_completes`. One run per
+turn is enough to show the ordering, not to quote a speed-up; the cold/warm gap is the resident
+process, not streaming.
+
+A tool-call turn streams no text: the block arrives as `<tool_call>{…}</tool_call>`, which the
+buffered path parses out, so the first text is held back until it cannot be a tool block. Reasoning
+appears only if the CLI sends `agent_thought_chunk`; the mock does, the real CLI was not exercised
+for it.

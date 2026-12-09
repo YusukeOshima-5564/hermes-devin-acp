@@ -547,6 +547,7 @@ class ResidentACPConnection:
         text_parts: list[str] | None = None,
         reasoning_parts: list[str] | None = None,
         allow_file_requests: bool = True,
+        on_update: Any = None,
     ) -> Any:
         """Send one request and return its result, consuming the notifications it triggers."""
         request_id = next(self._ids)
@@ -566,6 +567,15 @@ class ResidentACPConnection:
                 message = self._inbox.get(timeout=0.1)
             except queue.Empty:
                 continue
+            if on_update is not None and message.get("method") == "session/update":
+                # Hand the chunk to the stream consumer *now*, before the turn's result exists.
+                raw_params = message.get("params")
+                raw_update = raw_params.get("update") if isinstance(raw_params, dict) else None
+                raw_content = raw_update.get("content") if isinstance(raw_update, dict) else None
+                chunk = str(raw_content.get("text") or "") if isinstance(raw_content, dict) else ""
+                if chunk:
+                    kind = str(raw_update.get("sessionUpdate") or "") if isinstance(raw_update, dict) else ""
+                    on_update(kind, chunk)
             if self.client._handle_server_message(
                 message, process=self.proc, cwd=self.client._acp_cwd, text_parts=text_parts,
                 reasoning_parts=reasoning_parts, allow_file_requests=allow_file_requests,
@@ -980,6 +990,7 @@ class _RequestState(threading.local):
     messages: list[dict[str, Any]] | None = None
     tools: list[dict[str, Any]] | None = None
     created_session: str = ""
+    on_update: Any = None
 
 
 _client_class: type | None = None
@@ -1083,14 +1094,124 @@ def client_class() -> type:
             )
 
         def _create_chat_completion(self, *, messages: Any = None, tools: Any = None, **kwargs: Any) -> Any:
-            """Remember the history and tool schemas: they decide whether a session may continue."""
+            """Remember the history and tool schemas: they decide whether a session may continue.
+
+            ``stream=True`` from a caller that asks for it directly is served by
+            ``_stream_completion``; everything else keeps Hermes' buffered path.
+            """
             self._request_state.messages = messages or []
             self._request_state.tools = tools or []
             try:
+                if kwargs.get("stream") and resident_enabled():
+                    return self._stream_completion(messages=messages or [], tools=tools, **kwargs)
                 return super()._create_chat_completion(messages=messages, tools=tools, **kwargs)
             finally:
                 self._request_state.messages = None
                 self._request_state.tools = None
+
+        def _stream_completion(
+            self,
+            *,
+            messages: list[dict[str, Any]],
+            tools: Any = None,
+            model: str | None = None,
+            timeout: Any = None,
+            tool_choice: Any = None,
+            **_: Any,
+        ) -> Any:
+            """Yield ``session/update`` chunks as they arrive, then one final chunk with the tool calls.
+
+            Hermes' own ``_should_stream()`` refuses ``acp://`` providers, so the Desktop surface still
+            takes the buffered path; this serves callers that ask for ``stream=True`` directly. The
+            final chunk carries no text, because the text was already streamed — nothing is shown
+            twice. Without the resident transport there is nothing to stream from, so the buffered
+            path answers instead.
+            """
+            from types import SimpleNamespace
+
+            from agent.acp_client import _effective_timeout, _format_messages_as_prompt
+
+            prompt_text = _format_messages_as_prompt(messages, model=model, tools=tools, tool_choice=tool_choice)
+            events: queue.Queue = queue.Queue()
+            timings: dict[str, float] = {}
+            started = time.monotonic()
+            self.last_stream_timings = timings
+
+            def sink(kind: str, text: str) -> None:
+                elapsed = time.monotonic() - started
+                if kind == "agent_thought_chunk":
+                    timings.setdefault("first_thought", elapsed)
+                elif kind == "agent_message_chunk":
+                    timings.setdefault("first_message", elapsed)
+                events.put(("chunk", kind, text))
+
+            def worker() -> None:
+                self._request_state.on_update = sink
+                try:
+                    text, reasoning = self._run_prompt(
+                        prompt_text, timeout_seconds=_effective_timeout(timeout), model=model,
+                    )
+                    events.put(("done", text, reasoning))
+                except BaseException as exc:  # noqa: BLE001 - handed to the stream consumer
+                    events.put(("error", exc))
+                finally:
+                    self._request_state.on_update = None
+
+            threading.Thread(target=worker, daemon=True).start()
+
+            def chunks() -> Any:
+                # A tool call arrives as text (``<tool_call>{…}</tool_call>``) that the buffered path
+                # parses out of the message. Streaming cannot know that until the block completes, so
+                # the first text is held until it provably is not a tool block — otherwise the raw
+                # block would be shown *and* the parsed call returned, which is a duplicate.
+                marker = "<tool_call>"
+                held, committed, suppressed = "", False, False
+                while True:
+                    item = events.get()
+                    if item[0] == "chunk":
+                        kind, text = item[1], item[2]
+                        is_thought = kind == "agent_thought_chunk"
+                        if not is_thought and not suppressed and not committed:
+                            held += text
+                            probe = held.lstrip()
+                            if probe.startswith(marker):
+                                suppressed = True
+                                held = ""
+                                continue
+                            if probe and marker.startswith(probe):
+                                continue  # could still become a tool block: wait for more
+                            committed = True
+                            text, held = held, ""
+                        if suppressed and not is_thought:
+                            continue
+                        delta = SimpleNamespace(
+                            role=None, content=None if is_thought else text, tool_calls=None,
+                            reasoning_content=text if is_thought else None,
+                            reasoning=text if is_thought else None,
+                        )
+                        yield SimpleNamespace(choices=[SimpleNamespace(index=0, delta=delta, finish_reason=None)],
+                                              model=model, usage=None)
+                    elif item[0] == "error":
+                        raise item[1]
+                    else:
+                        timings["completed"] = time.monotonic() - started
+                        tool_calls = [
+                            SimpleNamespace(index=index, id=call_id, type="function",
+                                            function=SimpleNamespace(name=name, arguments=arguments))
+                            for index, (call_id, name, arguments) in enumerate(_tool_calls_in(item[1]))
+                        ]
+                        delta = SimpleNamespace(role="assistant", content=None, tool_calls=tool_calls or None,
+                                                reasoning_content=None, reasoning=None)
+                        yield SimpleNamespace(
+                            choices=[SimpleNamespace(index=0, delta=delta,
+                                                     finish_reason="tool_calls" if tool_calls else "stop")],
+                            model=model, usage=None,
+                        )
+                        yield SimpleNamespace(choices=[], model=model, usage=SimpleNamespace(
+                            prompt_tokens=0, completion_tokens=0, total_tokens=0))
+                        return
+
+            return chunks()
 
         def _run_prompt_with_sessions(
             self,
@@ -1184,6 +1305,7 @@ def client_class() -> type:
                     deadline=deadline,
                     text_parts=text_parts,
                     reasoning_parts=reasoning_parts,
+                    on_update=self._request_state.on_update,
                 )
             return "".join(text_parts), "".join(reasoning_parts)
 
@@ -1225,6 +1347,7 @@ def client_class() -> type:
                         text_parts=text_parts,
                         reasoning_parts=reasoning_parts,
                         allow_file_requests=allow_file_requests,
+                        on_update=self._request_state.on_update,
                     )
 
                 yield session, request

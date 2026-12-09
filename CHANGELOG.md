@@ -23,6 +23,12 @@ All notable changes to this project are documented here. This project follows
   passed as `devin --permission-mode <mode> acp`, so tool calls stop being refused
   when the user asks for it. `normal` stays the default and passes no flag at all;
   `dangerous` and `autonomous` are documented as unsafe and never defaulted.
+- True streaming when a caller asks for `stream=True`: `agent_message_chunk` and
+  `agent_thought_chunk` are yielded as they arrive (the thought as
+  `reasoning_content`), the final chunk carries the tool calls and no repeated
+  text, and `last_stream_timings` records the first message, first thought and
+  completion. Hermes' own `_should_stream()` still refuses `acp://`, so this is
+  opt-in by the caller, not a change to the Desktop surface.
 - An `auto_approve_permissions` setting (and `HERMES_DEVIN_ACP_AUTO_APPROVE`) that
   lets Hermes answer `session/request_permission` with `selected` for the listed
   kinds (`execute`, `edit`, `read`). Empty by default, so every request is still
