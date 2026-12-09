@@ -10,7 +10,7 @@ from __future__ import annotations
 import dataclasses
 import importlib
 import json
-import shlex
+import os
 import shutil
 import sys
 import warnings
@@ -25,6 +25,15 @@ from tests.conftest import (
 from tests.fake_devin import MODEL_IDS, PICKER_IDS
 
 pytestmark = pytest.mark.usefixtures("hermes_root")
+
+
+def _norm(path) -> str:
+    """Compare CLI paths the way the OS does.
+
+    Windows resolves case-insensitively and ``shutil.which`` echoes the PATHEXT casing
+    (``devin.CMD``) rather than the name written to disk (``devin.cmd``).
+    """
+    return os.path.normcase(str(path))
 
 
 @pytest.fixture
@@ -69,7 +78,11 @@ def test_plugin_is_discovered_and_registered(providers):
 def test_sign_in_hint_is_the_devin_login(providers, fake_devin):
     from agent.turn_failure_copy import oauth_relogin_command
 
-    assert oauth_relogin_command("devin-acp") == shlex.join([str(fake_devin.path), "auth", "login"])
+    hint = oauth_relogin_command("devin-acp")
+    # Hermes renders POSIX quoting on POSIX and ``subprocess.list2cmdline`` on Windows, so
+    # compare the parts rather than the quoting: the resolved CLI plus the declared login args.
+    assert _norm(hint).startswith(_norm(fake_devin.path))
+    assert hint.endswith("auth login")
 
 
 def test_external_process_resolvers_see_the_plugin(providers, fake_devin):
@@ -80,11 +93,11 @@ def test_external_process_resolvers_see_the_plugin(providers, fake_devin):
 
     status = get_external_process_provider_status("devin-acp")
     assert status["configured"] is True
-    assert status["resolved_command"] == str(fake_devin.path)
+    assert _norm(status["resolved_command"]) == _norm(fake_devin.path)
     assert status["args"] == ["acp"]
 
     creds = resolve_external_process_provider_credentials("devin-acp")
-    assert creds["command"] == str(fake_devin.path)
+    assert _norm(creds["command"]) == _norm(fake_devin.path)
     assert creds["base_url"] == "acp://devin"
 
 
@@ -97,7 +110,7 @@ def test_setup_status_and_catalog_against_cli(providers, fake_devin, monkeypatch
     status = profile.setup_status()
     assert status["available"] is True
     assert status["logged_in"] is False
-    assert status["login_command"] == [str(fake_devin.path), "auth", "login"]
+    assert [_norm(part) for part in status["login_command"]] == [_norm(fake_devin.path), "auth", "login"]
     assert profile.discover_models() is None
 
     monkeypatch.setenv("FAKE_DEVIN_LOGGED_IN", "1")

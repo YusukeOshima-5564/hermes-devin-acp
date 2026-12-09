@@ -27,6 +27,20 @@ jobs:
       - run: pytest -q
       - run: bash -n install.sh uninstall.sh
 
+  windows-test:
+    # Gate A: the fake CLI is resolved through PATH, and `shutil.which` on Windows only
+    # accepts PATHEXT extensions. The POSIX-only matrix never saw the extension-less shim
+    # fall through to a real, authenticated `devin.EXE`.
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-python@v7
+        with:
+          python-version: '3.12'
+      - run: python -m pip install pytest ruff
+      - run: ruff check .
+      - run: pytest -q
+
   hermes-integration:
     # Loads the plugin through a real Hermes Agent checkout: the pinned release is the
     # supported minimum; `main` is advisory and only flags upcoming contract drift.

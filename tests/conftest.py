@@ -212,15 +212,30 @@ def hermes_root() -> Path:
     return root
 
 
+def _write_cli_launcher(bin_dir: Path) -> Path:
+    """Write a ``devin`` launcher this OS resolves through PATH.
+
+    POSIX uses a bash shim. Windows never resolves an extension-less file — ``shutil.which``
+    walks PATHEXT — so the tests would silently pick up a real ``devin.EXE``; Windows gets a
+    ``.cmd`` that forwards to the same Python stand-in. Both pass ``sys.argv`` through unchanged.
+    """
+    if os.name == "nt":
+        launcher = bin_dir / "devin.cmd"
+        launcher.write_text(f'@echo off\r\n"{sys.executable}" "{FAKE_DEVIN}" %*\r\n', newline="\r\n")
+    else:
+        launcher = bin_dir / "devin"
+        launcher.write_text(f'#!/usr/bin/env bash\nexec "{sys.executable}" "{FAKE_DEVIN}" "$@"\n')
+        launcher.chmod(0o755)
+    return launcher
+
+
 @pytest.fixture
 def fake_devin(tmp_path, monkeypatch):
     """A ``devin`` stand-in on PATH speaking the CLI subset the plugin uses, incl. ACP."""
     bin_dir = tmp_path / "bin"
     bin_dir.mkdir()
     log = tmp_path / "fake-devin.log"
-    script = bin_dir / "devin"
-    script.write_text(f'#!/usr/bin/env bash\nexec "{sys.executable}" "{FAKE_DEVIN}" "$@"\n')
-    script.chmod(0o755)
+    script = _write_cli_launcher(bin_dir)
     monkeypatch.setenv("PATH", f"{bin_dir}{os.pathsep}{os.environ.get('PATH', '')}")
     monkeypatch.setenv("FAKE_DEVIN_LOG", str(log))
     monkeypatch.setenv("FAKE_DEVIN_LOGGED_IN", "1")
