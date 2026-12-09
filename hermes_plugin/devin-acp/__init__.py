@@ -11,6 +11,7 @@ from __future__ import annotations
 import atexit
 import collections
 import contextlib
+import hashlib
 import itertools
 import json
 import os
@@ -429,11 +430,203 @@ def resident_count() -> int:
         return sum(1 for connection in _residents.values() if connection.alive())
 
 
+SESSION_REUSE_ENV_VAR = "HERMES_DEVIN_ACP_SESSION_REUSE"
+SESSION_REUSE_LIMIT = 4
+_PERMANENT_INVALIDATIONS = frozenset(
+    {"connection_generation_changed", "model_changed", "tools_changed", "cwd_changed", "state:invalid", "state:closed"}
+)
+
+
+def session_reuse_enabled() -> bool:
+    """Session reuse is opt-in, and only means anything on top of the resident transport."""
+    return resident_enabled() and os.getenv(SESSION_REUSE_ENV_VAR, "").strip().lower() in {"1", "true", "yes", "on"}
+
+
+def messages_fingerprint(messages: list[dict[str, Any]] | None) -> tuple[tuple[str, str], ...]:
+    """Comparable form of the history Hermes sends: role plus text, nothing else."""
+    rows: list[tuple[str, str]] = []
+    for message in messages or []:
+        if not isinstance(message, dict):
+            continue
+        content = message.get("content")
+        if isinstance(content, list):
+            text = "".join(str(part.get("text") or "") for part in content if isinstance(part, dict))
+        else:
+            text = str(content or "")
+        rows.append((str(message.get("role") or "").strip().lower(), text))
+    return tuple(rows)
+
+
+def tools_fingerprint(tools: list[dict[str, Any]] | None) -> str:
+    """Short stable digest of the tool schemas, which the prompt preamble renders."""
+    return hashlib.sha256(json.dumps(tools or [], sort_keys=True, ensure_ascii=False).encode("utf-8")).hexdigest()[:16]
+
+
+@dataclass
+class SessionRecord:
+    """One ACP session inside a resident process, plus exactly what it has already been told."""
+
+    session_id: str
+    model: str
+    tools_fingerprint: str
+    cwd: str
+    generation: int
+    sent_history: tuple[tuple[str, str], ...] = ()
+    last_response: str = ""
+    state: str = "ready"  # ready | in-flight | invalid | closed
+    reason: str = ""
+
+    def reuse_verdict(
+        self,
+        *,
+        messages: tuple[tuple[str, str], ...],
+        model: str,
+        tools_fingerprint: str,
+        cwd: str,
+        generation: int,
+    ) -> tuple[bool, str]:
+        """Whether this session may answer ``messages`` as a continuation, and why not.
+
+        Conservative by design: a continuation is only the turn Hermes appends to a history this
+        session already produced — an assistant message identical to the reply it gave, plus one
+        user message. Anything else (edit, compression, branch, tool round trip, uncertainty) gets
+        a fresh session with the full history.
+        """
+        if self.state != "ready":
+            return False, f"state:{self.state}"
+        if generation != self.generation:
+            return False, "connection_generation_changed"
+        if model != self.model:
+            return False, "model_changed"
+        if tools_fingerprint != self.tools_fingerprint:
+            return False, "tools_changed"
+        if cwd != self.cwd:
+            return False, "cwd_changed"
+        if not self.sent_history:
+            return False, "nothing_sent_yet"
+        if tuple(messages[: len(self.sent_history)]) != self.sent_history:
+            return False, "history_prefix_mismatch"
+        tail = tuple(messages[len(self.sent_history):])
+        if len(tail) != 2:
+            return False, f"unsupported_tail:{len(tail)}"
+        (role, reply), (user_role, _text) = tail
+        if role != "assistant" or reply.strip() != self.last_response.strip():
+            return False, "assistant_reply_mismatch"
+        if user_role != "user":
+            return False, "tail_is_not_a_user_turn"
+        return True, "reuse"
+
+
+class SessionRegistry:
+    """The ACP sessions one resident process may continue, and the reasons they are dropped."""
+
+    def __init__(self, limit: int = SESSION_REUSE_LIMIT) -> None:
+        self.limit = limit
+        self._records: dict[tuple[Any, ...], list[SessionRecord]] = {}
+        self._lock = threading.Lock()
+
+    def claim(
+        self,
+        *,
+        key: tuple[Any, ...],
+        messages: tuple[tuple[str, str], ...],
+        model: str,
+        tools_fingerprint: str,
+        cwd: str,
+        generation: int,
+    ) -> tuple[SessionRecord | None, str]:
+        """Mark a reusable session in-flight, or report why none could be used."""
+        with self._lock:
+            records = self._records.get(key, [])
+            for record in records:
+                verdict, reason = record.reuse_verdict(
+                    messages=messages, model=model, tools_fingerprint=tools_fingerprint,
+                    cwd=cwd, generation=generation,
+                )
+                if verdict:
+                    record.state = "in-flight"
+                    return record, "reuse"
+                if reason in _PERMANENT_INVALIDATIONS:
+                    record.state, record.reason = "invalid", reason
+            return None, "no_reusable_session"
+
+    def register(
+        self,
+        *,
+        key: tuple[Any, ...],
+        session_id: str,
+        model: str,
+        tools_fingerprint: str,
+        cwd: str,
+        generation: int,
+        messages: tuple[tuple[str, str], ...],
+        response: str,
+    ) -> SessionRecord:
+        """Remember a freshly opened session together with the history it was given."""
+        record = SessionRecord(
+            session_id=session_id, model=model, tools_fingerprint=tools_fingerprint, cwd=cwd,
+            generation=generation, sent_history=messages, last_response=response, state="ready",
+        )
+        with self._lock:
+            records = [existing for existing in self._records.get(key, []) if existing.session_id != session_id]
+            records.append(record)
+            del records[: max(0, len(records) - self.limit)]
+            self._records[key] = records
+        return record
+
+    def complete(self, record: SessionRecord, *, messages: tuple[tuple[str, str], ...], response: str) -> None:
+        """A continued turn finished: the session now covers ``messages`` and this reply."""
+        with self._lock:
+            record.sent_history = messages
+            record.last_response = response
+            record.state = "ready"
+
+    def fail(self, record: SessionRecord, reason: str) -> None:
+        """The turn failed: the session's state is unknown, so it must not be reused."""
+        with self._lock:
+            record.state, record.reason = "invalid", reason
+
+    def invalidate(self, *, key: tuple[Any, ...] | None = None, reason: str = "manual") -> int:
+        """Drop every record for ``key`` (or all of them); returns how many were invalidated."""
+        with self._lock:
+            keys = [key] if key is not None else list(self._records)
+            dropped = 0
+            for known in keys:
+                for record in self._records.get(known, []):
+                    if record.state != "invalid":
+                        dropped += 1
+                    record.state, record.reason = "invalid", reason
+            return dropped
+
+    def snapshot(self) -> list[dict[str, Any]]:
+        """Diagnostics: one row per known session, without any prompt text."""
+        with self._lock:
+            return [
+                {"sessionId": record.session_id, "state": record.state, "reason": record.reason,
+                 "model": record.model, "turns": len(record.sent_history) // 2}
+                for records in self._records.values() for record in records
+            ]
+
+    def clear(self) -> None:
+        with self._lock:
+            self._records.clear()
+
+
+_sessions = SessionRegistry()
+
+
+def session_registry() -> SessionRegistry:
+    return _sessions
+
+
 atexit.register(close_residents)
 
 
 class _RequestState(threading.local):
     model: str = ""
+    messages: list[dict[str, Any]] | None = None
+    tools: list[dict[str, Any]] | None = None
+    created_session: str = ""
 
 
 _client_class: type | None = None
@@ -488,10 +681,85 @@ def client_class() -> type:
             **kwargs: Any,
         ) -> tuple[str, str]:
             self._request_state.model = str(model or "").strip()
+            self._request_state.created_session = ""
             try:
-                return super()._run_prompt(prompt_text, timeout_seconds=timeout_seconds, model=model, **kwargs)
+                if not session_reuse_enabled():
+                    return super()._run_prompt(prompt_text, timeout_seconds=timeout_seconds, model=model, **kwargs)
+                return self._run_prompt_with_sessions(prompt_text, timeout_seconds=timeout_seconds, model=model, **kwargs)
             finally:
                 self._request_state.model = ""
+
+        def _create_chat_completion(self, *, messages: Any = None, tools: Any = None, **kwargs: Any) -> Any:
+            """Remember the history and tool schemas: they decide whether a session may continue."""
+            self._request_state.messages = messages or []
+            self._request_state.tools = tools or []
+            try:
+                return super()._create_chat_completion(messages=messages, tools=tools, **kwargs)
+            finally:
+                self._request_state.messages = None
+                self._request_state.tools = None
+
+        def _run_prompt_with_sessions(
+            self,
+            prompt_text: str,
+            *,
+            timeout_seconds: float,
+            model: str | None = None,
+            **kwargs: Any,
+        ) -> tuple[str, str]:
+            """Continue the session this conversation already owns, or open a new one.
+
+            A continued turn sends only the new user message: the session already holds the
+            preamble and the transcript it produced. Everything that could make that unsafe is
+            rejected by ``SessionRecord.reuse_verdict`` and costs a full new session instead.
+            """
+            messages = messages_fingerprint(self._request_state.messages)
+            tools_fp = tools_fingerprint(self._request_state.tools)
+            model_id = str(model or "").strip()
+            connection = resident_for(self)
+            record, _verdict = _sessions.claim(
+                key=connection.key, messages=messages, model=model_id,
+                tools_fingerprint=tools_fp, cwd=self._acp_cwd, generation=id(connection),
+            )
+            if record is not None:
+                try:
+                    text, reasoning = self._continue_session(connection, record, messages, timeout_seconds=timeout_seconds)
+                except BaseException as exc:
+                    _sessions.fail(record, f"prompt_failed:{type(exc).__name__}")
+                    raise
+                _sessions.complete(record, messages=messages, response=text)
+                return text, reasoning
+
+            text, reasoning = super()._run_prompt(prompt_text, timeout_seconds=timeout_seconds, model=model, **kwargs)
+            if session_id := self._request_state.created_session:
+                _sessions.register(
+                    key=connection.key, session_id=session_id, model=model_id,
+                    tools_fingerprint=tools_fp, cwd=self._acp_cwd, generation=id(connection),
+                    messages=messages, response=text,
+                )
+            return text, reasoning
+
+        def _continue_session(
+            self,
+            connection: Any,
+            record: SessionRecord,
+            messages: tuple[tuple[str, str], ...],
+            *,
+            timeout_seconds: float,
+        ) -> tuple[str, str]:
+            """Send just the new user message to an existing session and collect its answer."""
+            deadline = time.monotonic() + timeout_seconds
+            text_parts: list[str] = []
+            reasoning_parts: list[str] = []
+            with connection.turn(deadline):
+                connection.request(
+                    "session/prompt",
+                    {"sessionId": record.session_id, "prompt": [{"type": "text", "text": messages[-1][1]}]},
+                    deadline=deadline,
+                    text_parts=text_parts,
+                    reasoning_parts=reasoning_parts,
+                )
+            return "".join(text_parts), "".join(reasoning_parts)
 
         @contextlib.contextmanager
         def _session(self, timeout_seconds: float, *, allow_file_requests: bool = True):
@@ -515,6 +783,7 @@ def client_class() -> type:
                 ) or {}
                 if not str(session.get("sessionId") or "").strip():
                     raise RuntimeError(f"{self.label} did not return a sessionId.")
+                self._request_state.created_session = str(session.get("sessionId") or "").strip()
 
                 def request(
                     method: str,

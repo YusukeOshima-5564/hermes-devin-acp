@@ -232,6 +232,33 @@ def providers(hermes_home):
     return importlib.import_module("providers")
 
 
+@pytest.fixture
+def devin(providers, fake_devin, tmp_path, monkeypatch):
+    """Client factory over the fake CLI; the resident transport is on unless a test says otherwise."""
+    from hermes_cli.auth import resolve_external_process_provider_credentials
+
+    monkeypatch.setenv("HERMES_DEVIN_ACP_RESIDENT", "1")
+    profile = providers.get_provider_profile("devin-acp")
+    creds = resolve_external_process_provider_credentials("devin-acp")
+    clients: list = []
+
+    def build(**overrides):
+        kwargs = {
+            "api_key": creds["api_key"], "base_url": creds["base_url"],
+            "command": creds["command"], "args": creds["args"], "acp_cwd": str(tmp_path),
+        }
+        kwargs.update(overrides)
+        client = profile.create_client(**kwargs)
+        clients.append(client)
+        return client
+
+    yield build
+    # Module-level residency outlives a test's client, so tear every process down explicitly.
+    sys.modules[type(profile).__module__].close_residents()
+    for client in clients:
+        client.close()
+
+
 def _write_cli_launcher(bin_dir: Path) -> Path:
     """Write a ``devin`` launcher this OS resolves through PATH.
 

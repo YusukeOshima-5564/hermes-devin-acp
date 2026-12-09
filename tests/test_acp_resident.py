@@ -10,8 +10,6 @@ Counts come from the mock's event log through ``tests/acp_measure.py``, never fr
 
 from __future__ import annotations
 
-import sys
-
 import pytest
 
 from tests.acp_measure import summarize
@@ -20,33 +18,6 @@ pytestmark = pytest.mark.usefixtures("hermes_root")
 
 MODEL = "claude-opus-medium"
 OTHER_MODEL = "claude-opus-high"
-
-
-@pytest.fixture
-def devin(providers, fake_devin, tmp_path, monkeypatch):
-    """Client factory over the fake CLI, resident transport on unless the test says otherwise."""
-    from hermes_cli.auth import resolve_external_process_provider_credentials
-
-    monkeypatch.setenv("HERMES_DEVIN_ACP_RESIDENT", "1")
-    profile = providers.get_provider_profile("devin-acp")
-    creds = resolve_external_process_provider_credentials("devin-acp")
-    clients: list = []
-
-    def build(**overrides):
-        kwargs = {
-            "api_key": creds["api_key"], "base_url": creds["base_url"],
-            "command": creds["command"], "args": creds["args"], "acp_cwd": str(tmp_path),
-        }
-        kwargs.update(overrides)
-        client = profile.create_client(**kwargs)
-        clients.append(client)
-        return client
-
-    yield build
-    # Module-level residency outlives a test's client, so tear every process down explicitly.
-    sys.modules[type(profile).__module__].close_residents()
-    for client in clients:
-        client.close()
 
 
 def turn(client, text: str = "ping", model: str = MODEL):

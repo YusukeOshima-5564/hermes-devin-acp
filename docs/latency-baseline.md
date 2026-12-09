@@ -122,3 +122,47 @@ Notes that the implementation makes explicit:
   `atexit` hook reaps anything left behind.
 - **Measurement.** In a resident process the spawn/initialize intervals belong to the first turn
   only; the aggregator consumes them once and reports `n=1` rather than re-attributing them.
+
+## ACP-03: continuing a conversation's session (opt-in, off by default)
+
+`HERMES_DEVIN_ACP_SESSION_REUSE=1` (on top of the resident transport) lets a conversation keep its
+ACP session, so `session/new` and the model selection happen once instead of every turn. It is
+**off by default** and the epic keeps it out of real use until ACP-04 can prove the history a
+session holds is the history Hermes means.
+
+Three turns of one conversation, counts asserted through the same event log:
+
+| | stateless | resident | resident + reuse |
+|---|---|---|---|
+| spawn | 3 | 1 | 1 |
+| initialize | 3 | 1 | 1 |
+| session/new | 3 | 3 | **1** |
+| session/set_config_option | 3 | 3 | **1** |
+| session/prompt | 3 | 3 | 3 |
+
+A continued turn sends **only the new user message** — the session already holds the preamble and
+the transcript it produced — which is why reuse and delta transfer have to land together.
+
+### When a session is *not* continued
+
+The registry refuses, and the turn opens a fresh session with the full history:
+
+| Change | Verdict |
+|---|---|
+| assistant reply in the history differs from what the session produced | `assistant_reply_mismatch` |
+| history edited, compressed, branched, or shortened | `history_prefix_mismatch` |
+| anything but one new user turn appended (tool results, several messages) | `unsupported_tail:<n>` |
+| effective model changed | `model_changed` |
+| tool schemas changed | `tools_changed` |
+| workspace cwd changed | `cwd_changed` |
+| the resident process was replaced | `connection_generation_changed` |
+| the previous turn failed or was cancelled | `state:invalid` |
+| the session is mid-turn in another thread | `state:in-flight` |
+
+The first three are per-turn mismatches and leave the record in place; the rest are permanent and
+mark it invalid. Every reason is a named string, so the diagnostics and the table test in
+`tests/test_acp_sessions.py` speak the same vocabulary.
+
+Two things this deliberately does not do: it never sends the full history into an existing session,
+and it never guesses conversation identity from a shared prefix alone — the reply the session
+actually produced has to match what Hermes now holds.
