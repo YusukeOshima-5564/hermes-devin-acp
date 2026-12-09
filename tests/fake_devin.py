@@ -242,6 +242,8 @@ def _acp(argv: list[str]) -> int:
             # Read per prompt: a resident process cannot see an env change, a control file it can.
             prompt_error = _control("prompt_error", os.environ.get("FAKE_DEVIN_PROMPT_ERROR", "").strip())
             tool_call = _control("tool_call", tool_call)
+            crash_after = int(_control("crash_after_chunks", str(crash_after)) or 0)
+            echo = _control("echo", os.environ.get("FAKE_DEVIN_ECHO", "").strip())
             prompt_text = " ".join(str(p.get("text") or "") for p in params.get("prompt") or [] if isinstance(p, dict))
             _log({"prompt": prompt_text, "model": model, "pid": pid, "t": time.time(),
                   "sessionId": params.get("sessionId") or session_id})
@@ -262,7 +264,13 @@ def _acp(argv: list[str]) -> int:
                 continue
             if cancel is None and prompt_error == "silent":
                 continue
-            text = f"<tool_call>{tool_call}</tool_call>" if tool_call else f"pong from {model}"
+            if tool_call:
+                text = f"<tool_call>{tool_call}</tool_call>"
+            elif echo:
+                tail = prompt_text.rsplit("User:\n", 1)[-1].strip().split("\n")[0]
+                text = f"pong from {model}: {(tail or prompt_text.strip())[:60]}"
+            else:
+                text = f"pong from {model}"
             thought_chunks = _split_into(f"thinking about {model}", thought_count) if thought_count > 0 else []
             for piece in thought_chunks:
                 if delay and cancel is None:

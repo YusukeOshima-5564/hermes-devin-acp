@@ -1,0 +1,194 @@
+"""ACP-05: crash, timeout, cancel, concurrency and resource limits.
+
+The rule under test throughout: a turn whose outcome is unknown is **never retried**, its session is
+never reused, and the process is retired — the next request starts clean. Everything asserted here
+comes from the fake CLI's event log, so nothing depends on timing.
+"""
+
+from __future__ import annotations
+
+import json
+import sys
+import threading
+import time
+
+import pytest
+
+from tests.acp_measure import read_events, summarize
+
+pytestmark = pytest.mark.usefixtures("hermes_root")
+
+MODEL = "claude-opus-medium"
+OTHER_MODEL = "claude-opus-high"
+
+
+@pytest.fixture
+def client(providers, devin, monkeypatch, tmp_path):
+    """A resident client with a control file for faults, and its plugin module."""
+    control = tmp_path / "control.json"
+    control.write_text(json.dumps({}), encoding="utf-8")
+    monkeypatch.setenv("FAKE_DEVIN_CONTROL", str(control))
+    module = sys.modules[type(providers.get_provider_profile("devin-acp")).__module__]
+    module.session_registry().clear()
+    instance = devin()
+    yield instance, module, control
+    module.session_registry().clear()
+
+
+def ask(client, text: str, *, model: str = MODEL, timeout: float = 60):
+    return client.chat.completions.create(
+        model=model, messages=[{"role": "user", "content": text}], timeout=timeout)
+
+
+def set_control(control, **values):
+    control.write_text(json.dumps(values), encoding="utf-8")
+
+
+def prompts(fake_devin) -> list[str]:
+    return [event["prompt"] for event in read_events(fake_devin.log) if "prompt" in event]
+
+
+def session_ids(events) -> set[str]:
+    """Every session the CLI opened, including sessions whose prompt never finished."""
+    return {
+        event["sessionId"] for event in events
+        if event.get("kind") == "rpc_out" and event.get("method") == "session/new" and event.get("sessionId")
+    }
+
+
+def test_a_crashed_process_is_replaced_and_never_retried(client, fake_devin):
+    instance, _module, control = client
+    set_control(control, crash_after_chunks="1")
+    with pytest.raises(RuntimeError):
+        ask(instance, "boom")
+
+    set_control(control)
+    answer = ask(instance, "after the crash")
+    assert answer.choices[0].message.content == f"pong from {MODEL}"
+
+    events = read_events(fake_devin.log)
+    summary = summarize(events)
+    assert summary["counts"]["session/prompt"] == 2, "the failed prompt is not retried"
+    assert summary["counts"]["spawn"] == 2, "the crashed process is replaced"
+    assert summary["counts"]["session/new"] == 2
+    assert len(session_ids(events)) == 2, "the dead session's id is not reused"
+
+
+def test_a_timed_out_prompt_is_cancelled_and_the_process_retired(client, fake_devin):
+    instance, _module, control = client
+    set_control(control, prompt_error="silent")
+    with pytest.raises(TimeoutError):
+        ask(instance, "hang", timeout=1)
+
+    set_control(control)
+    assert ask(instance, "recovered").choices[0].message.content == f"pong from {MODEL}"
+
+    events = read_events(fake_devin.log)
+    assert any(event.get("kind") == "cancelled" for event in events), "the turn is cancelled, not abandoned"
+    assert len(prompts(fake_devin)) == 2
+    summary = summarize(events)
+    assert summary["counts"]["spawn"] == 2
+    assert len(session_ids(events)) == 2
+
+
+def test_a_clean_json_rpc_error_keeps_the_process(client, fake_devin):
+    instance, _module, control = client
+    set_control(control, prompt_error="rpc")
+    with pytest.raises(RuntimeError):
+        ask(instance, "rejected")
+    set_control(control)
+    ask(instance, "fine")
+
+    summary = summarize(read_events(fake_devin.log))
+    assert summary["counts"]["spawn"] == 1, "a clean error does not require a new process"
+    assert summary["counts"]["session/new"] == 2
+
+
+def test_concurrent_conversations_do_not_mix(client, fake_devin):
+    instance, _module, control = client
+    set_control(control, echo="1")
+    answers: dict[str, list[str]] = {"left": [], "right": []}
+    errors: list[BaseException] = []
+
+    def run(name: str) -> None:
+        try:
+            for turn in range(2):
+                text = f"{name}-{turn}"
+                answers[name].append(ask(instance, text).choices[0].message.content)
+        except BaseException as exc:  # noqa: BLE001 - the test reports what happened
+            errors.append(exc)
+
+    threads = [threading.Thread(target=run, args=(name,)) for name in answers]
+    for thread in threads:
+        thread.start()
+    for thread in threads:
+        thread.join(timeout=120)
+
+    assert not errors
+    for name, texts in answers.items():
+        for turn, text in enumerate(texts):
+            assert text.endswith(f"{name}-{turn}"), f"{name} got someone else's answer: {text!r}"
+    assert summarize(read_events(fake_devin.log))["counts"]["session/prompt"] == 4
+
+
+def test_two_threads_never_share_one_session(client, fake_devin, monkeypatch):
+    instance, _module, control = client
+    monkeypatch.setenv("HERMES_DEVIN_ACP_SESSION_REUSE", "1")
+    set_control(control, echo="1")
+    results: list[str] = []
+    errors: list[BaseException] = []
+
+    def run() -> None:
+        try:
+            results.append(ask(instance, "same conversation").choices[0].message.content)
+        except BaseException as exc:  # noqa: BLE001
+            errors.append(exc)
+
+    threads = [threading.Thread(target=run) for _ in range(2)]
+    for thread in threads:
+        thread.start()
+    for thread in threads:
+        thread.join(timeout=120)
+
+    assert not errors, errors
+    assert len(results) == 2, "both threads got an answer"
+    assert all("same conversation" in result for result in results)
+    summary = summarize(read_events(fake_devin.log))
+    assert summary["counts"]["session/new"] == 2, "the busy session is not handed to a second thread"
+
+
+def test_idle_processes_are_reaped(client, fake_devin, monkeypatch):
+    instance, module, _control = client
+    ask(instance, "warm up")
+    assert module.resident_count() == 1
+
+    monkeypatch.setenv("HERMES_DEVIN_ACP_IDLE_TIMEOUT", "0.05")
+    time.sleep(0.2)
+    ask(instance, "after idling")
+
+    assert module.resident_count() == 1, "the idle process is replaced, not accumulated"
+    assert summarize(read_events(fake_devin.log))["counts"]["spawn"] == 2
+
+
+def test_the_process_count_is_capped(client, fake_devin, monkeypatch):
+    instance, module, _control = client
+    monkeypatch.setenv("HERMES_DEVIN_ACP_MAX_PROCESSES", "2")
+    ask(instance, f"hello from {MODEL}", model=MODEL)
+    first_pid = module.diagnostics()["processes"][0]["pid"]
+    ask(instance, f"hello from {OTHER_MODEL}", model=OTHER_MODEL)
+    ask(instance, "hello from swe", model="swe-1-6-fast")
+
+    assert module.resident_count() <= 2
+    pids = {process["pid"] for process in module.diagnostics()["processes"]}
+    assert first_pid not in pids, "the least recently used process was closed"
+    assert summarize(read_events(fake_devin.log))["counts"]["spawn"] == 3
+
+
+def test_diagnostics_carry_no_prompt_text_or_credentials(client, fake_devin, monkeypatch):
+    instance, module, _control = client
+    monkeypatch.setenv("GH_TOKEN", "ghp_must_not_leak")
+    ask(instance, "a very distinctive prompt")
+    snapshot = json.dumps(module.diagnostics())
+    assert "a very distinctive prompt" not in snapshot
+    assert "ghp_must_not_leak" not in snapshot
+    assert {"processes", "sessions", "limits"} <= set(json.loads(snapshot))

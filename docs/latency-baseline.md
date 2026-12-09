@@ -211,3 +211,33 @@ claim this issue makes — the session saw the same content, not less and not tw
 Refusal reasons added here: `system_changed` (a dynamic system instruction), `missing_assistant_echo`,
 `empty_tool_result`, `nothing_to_send`, `no_new_messages`, and `unsupported_tail:<n>` narrowed to
 "more than tool results plus one user turn".
+
+## ACP-05: failure, cancellation, concurrency and limits
+
+Residency makes failures shared, so the rules are explicit. **Nothing here retries a prompt.**
+
+| Situation | What happens | Why |
+|---|---|---|
+| prompt times out | `session/cancel` is sent, the session is invalidated, the process is retired | the prompt may have run: the outcome is unknown |
+| the child exits mid-turn (crash, EOF) | the session is invalidated, the process is retired | same |
+| the CLI answers with a JSON-RPC error | the session is invalidated, the process is **kept** | a clean answer: the agent is fine |
+| the next request after any of those | a new process and a new session | the old session id is never reused |
+| two threads, one conversation | one holds the session (`in-flight`), the other opens its own | a session is prompted by one turn at a time |
+| two threads, two conversations | serialised on the process's turn lock, each answer its own | one wire, one turn at a time |
+
+Limits, both read from the environment:
+
+| Setting | Default | Effect |
+|---|---|---|
+| `HERMES_DEVIN_ACP_IDLE_TIMEOUT` | 900 s | a process unused longer than this is closed on the next request |
+| `HERMES_DEVIN_ACP_MAX_PROCESSES` | 4 | past the cap the least recently used process is closed |
+| `SESSION_REUSE_LIMIT` (code) | 4 | sessions remembered per process |
+
+"Last used" is stamped when the handshake finishes and at the start of every turn, so a slow
+`initialize` cannot count as idle time and get a fresh process reaped by the turn that created it —
+that bug was found by the idle test before it shipped.
+
+`diagnostics()` reports the recovery state without prompt text or credentials: per process `pid`,
+`generation`, `healthy`, `reason`, `idle_seconds`, plus each session's `state`/`reason` and the
+active limits. `tests/test_acp_resilience.py` pins all of it, including a check that a distinctive
+prompt and `GH_TOKEN` never appear in the output.

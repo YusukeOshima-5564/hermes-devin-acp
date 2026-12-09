@@ -250,6 +250,11 @@ def with_model_flag(args: list[str], model: str) -> list[str]:
 
 
 RESIDENT_ENV_VAR = "HERMES_DEVIN_ACP_RESIDENT"
+IDLE_TIMEOUT_ENV_VAR = "HERMES_DEVIN_ACP_IDLE_TIMEOUT"
+MAX_PROCESSES_ENV_VAR = "HERMES_DEVIN_ACP_MAX_PROCESSES"
+DEFAULT_IDLE_TIMEOUT_SECONDS = 900.0
+DEFAULT_MAX_PROCESSES = 4
+_generations = itertools.count(1)
 RESIDENT_INIT_TIMEOUT_SECONDS = 30.0
 #: ACP v1 handshake, kept local so the plugin depends on no private Hermes constant.
 INITIALIZE_PARAMS: dict[str, Any] = {
@@ -263,6 +268,24 @@ _AUTH_ENV_NAMES = ("HOME", "USERPROFILE", "APPDATA", "LOCALAPPDATA", "XDG_CONFIG
 def resident_enabled() -> bool:
     """The resident transport is opt-in: unset keeps Hermes' spawn-per-turn path."""
     return os.getenv(RESIDENT_ENV_VAR, "").strip().lower() in {"1", "true", "yes", "on"}
+
+
+def _env_number(name: str, default: float) -> float:
+    try:
+        value = float(os.getenv(name, "") or default)
+    except ValueError:
+        return default
+    return value if value >= 0 else default
+
+
+def idle_timeout_seconds() -> float:
+    """How long a resident process may sit unused before the next request reaps it."""
+    return _env_number(IDLE_TIMEOUT_ENV_VAR, DEFAULT_IDLE_TIMEOUT_SECONDS)
+
+
+def max_processes() -> int:
+    """Upper bound on live resident processes; the least recently used is closed past it."""
+    return int(_env_number(MAX_PROCESSES_ENV_VAR, DEFAULT_MAX_PROCESSES))
 
 
 def _auth_fingerprint() -> tuple[tuple[str, str], ...]:
@@ -311,6 +334,10 @@ class ResidentACPConnection:
             (self.proc.stderr, lambda line: self._stderr_tail.append(line.rstrip("\n"))),
         ):
             threading.Thread(target=_pump, args=(stream, sink), daemon=True).start()
+        self.generation = next(_generations)
+        self.last_used = time.monotonic()
+        self.healthy = True
+        self.reason = ""
         with client._active_process_lock:
             client._active_processes.add(self.proc)
             client.is_closed = False
@@ -319,10 +346,36 @@ class ResidentACPConnection:
             INITIALIZE_PARAMS,
             deadline=time.monotonic() + RESIDENT_INIT_TIMEOUT_SECONDS,
         )
+        # Only now is the connection usable; stamping earlier would let a slow handshake count as
+        # idle time and get the fresh process reaped by the very turn that created it.
+        self.touch()
 
     # -- lifecycle ------------------------------------------------------
     def alive(self) -> bool:
-        return self.proc.poll() is None
+        """Reusable: still running and never poisoned by a timeout or a crash."""
+        return self.healthy and self.proc.poll() is None
+
+    def idle_seconds(self) -> float:
+        return max(0.0, time.monotonic() - self.last_used)
+
+    def touch(self) -> None:
+        self.last_used = time.monotonic()
+
+    def poison(self, reason: str) -> None:
+        """The process's state is unknown (timeout, crash, cancel): it must not serve another turn."""
+        self.healthy = False
+        self.reason = reason
+        self.client._terminate_process(self.proc)
+
+    def cancel(self, session_id: str) -> None:
+        """Ask the agent to stop a turn, the ACP way: a ``session/cancel`` notification."""
+        if not session_id or self.proc.stdin is None or self.proc.poll() is not None:
+            return
+        with contextlib.suppress(OSError, ValueError):
+            self.proc.stdin.write(json.dumps({
+                "jsonrpc": "2.0", "method": "session/cancel", "params": {"sessionId": session_id},
+            }) + "\n")
+            self.proc.stdin.flush()
 
     @contextlib.contextmanager
     def turn(self, deadline: float):
@@ -333,6 +386,7 @@ class ResidentACPConnection:
         try:
             if not self.alive():
                 raise RuntimeError(f"{self.client.label} resident process exited before the turn.")
+            self.touch()
             yield self
         finally:
             self._turn_lock.release()
@@ -395,13 +449,23 @@ _residents_lock = threading.Lock()
 
 
 def resident_for(client: Any) -> ResidentACPConnection:
-    """The live resident process for this client's compatibility key, spawned on first use."""
+    """The live resident process for this client's compatibility key, spawned on first use.
+
+    Before handing one out, connections that died, were poisoned by a timeout, or sat idle past
+    the limit are closed, and the process count is capped by closing the least recently used.
+    """
     key = resident_key(client)
     with _residents_lock:
-        for stale in [known for known, connection in _residents.items() if not connection.alive()]:
-            _residents.pop(stale).close()
+        limit = idle_timeout_seconds()
+        for known, connection in list(_residents.items()):
+            if not connection.alive() or connection.idle_seconds() > limit:
+                _residents.pop(known).close()
         connection = _residents.get(key)
         if connection is None:
+            cap = max_processes()
+            while len(_residents) >= max(1, cap):
+                oldest = min(_residents, key=lambda known: _residents[known].last_used)
+                _residents.pop(oldest).close()
             connection = ResidentACPConnection(client)
             _residents[key] = connection
         return connection
@@ -428,6 +492,20 @@ def resident_count() -> int:
     """Live resident processes; used by the tests and by diagnostics."""
     with _residents_lock:
         return sum(1 for connection in _residents.values() if connection.alive())
+
+
+def diagnostics() -> dict[str, Any]:
+    """Recovery, invalidation and reaping state — never prompt text, never credentials."""
+    with _residents_lock:
+        processes = [
+            {"pid": connection.proc.pid, "generation": connection.generation,
+             "healthy": connection.healthy, "reason": connection.reason,
+             "idle_seconds": round(connection.idle_seconds(), 3)}
+            for connection in _residents.values()
+        ]
+    registry = globals().get("_sessions")
+    return {"processes": processes, "sessions": registry.snapshot() if registry else [],
+            "limits": {"max_processes": max_processes(), "idle_timeout_seconds": idle_timeout_seconds()}}
 
 
 SESSION_REUSE_ENV_VAR = "HERMES_DEVIN_ACP_SESSION_REUSE"
@@ -618,6 +696,20 @@ class SessionRecord:
         return True, "reuse"
 
 
+def _state_is_unknown(exc: BaseException) -> bool:
+    """Whether a failed turn leaves the session's state unknown, so it must not be reused.
+
+    A JSON-RPC error is a clean answer (the agent is fine); a timeout or a dead child is not — the
+    prompt may have run, so the outcome is unknown and the process is retired.
+    """
+    if isinstance(exc, TimeoutError):
+        return True
+    if isinstance(exc, RuntimeError):
+        text = str(exc)
+        return "exited early" in text or "exited before the turn" in text
+    return False
+
+
 def _tool_calls_in(response_text: str) -> tuple[tuple[str, str, str], ...]:
     """``(id, name, arguments)`` of the tool calls a raw ACP response asked for."""
     from agent.acp_openai_bridge import extract_tool_calls_from_text
@@ -804,8 +896,17 @@ def client_class() -> type:
             self._request_state.model = str(model or "").strip()
             self._request_state.created_session = ""
             try:
-                if not session_reuse_enabled():
+                if not resident_enabled():
                     return super()._run_prompt(prompt_text, timeout_seconds=timeout_seconds, model=model, **kwargs)
+                if not session_reuse_enabled():
+                    connection = resident_for(self)
+                    try:
+                        return super()._run_prompt(
+                            prompt_text, timeout_seconds=timeout_seconds, model=model, **kwargs,
+                        )
+                    except BaseException as exc:
+                        self._recover(connection, exc, self._request_state.created_session)
+                        raise
                 return self._run_prompt_with_sessions(prompt_text, timeout_seconds=timeout_seconds, model=model, **kwargs)
             finally:
                 self._request_state.model = ""
@@ -842,7 +943,7 @@ def client_class() -> type:
             connection = resident_for(self)
             record, _verdict = _sessions.claim(
                 key=connection.key, messages=messages, model=model_id,
-                tools_fingerprint=tools_fp, cwd=self._acp_cwd, generation=id(connection),
+                tools_fingerprint=tools_fp, cwd=self._acp_cwd, generation=connection.generation,
                 system_fingerprint=system_fp,
             )
             if record is not None:
@@ -855,6 +956,7 @@ def client_class() -> type:
                     )
                 except BaseException as exc:
                     _sessions.fail(record, f"prompt_failed:{type(exc).__name__}")
+                    self._recover(connection, exc, record.session_id)
                     raise
                 # Only a completed answer may advance what the session is considered to hold.
                 _sessions.complete(
@@ -862,15 +964,34 @@ def client_class() -> type:
                 )
                 return text, reasoning
 
-            text, reasoning = super()._run_prompt(prompt_text, timeout_seconds=timeout_seconds, model=model, **kwargs)
+            try:
+                text, reasoning = super()._run_prompt(
+                    prompt_text, timeout_seconds=timeout_seconds, model=model, **kwargs,
+                )
+            except BaseException as exc:
+                self._recover(connection, exc, self._request_state.created_session)
+                raise
             if session_id := self._request_state.created_session:
                 _sessions.register(
                     key=connection.key, session_id=session_id, model=model_id,
-                    tools_fingerprint=tools_fp, cwd=self._acp_cwd, generation=id(connection),
+                    tools_fingerprint=tools_fp, cwd=self._acp_cwd, generation=connection.generation,
                     messages=messages, response=text, tool_calls=_tool_calls_in(text),
                     system_fingerprint=system_fp,
                 )
             return text, reasoning
+
+        def _recover(self, connection: Any, exc: BaseException, session_id: str = "") -> None:
+            """Cancel what may still be running, retire the process, and drop its sessions.
+
+            Only for turns whose outcome is unknown: a clean JSON-RPC error leaves the process
+            usable, and nothing here retries the prompt — the caller sees the failure.
+            """
+            if not _state_is_unknown(exc):
+                return
+            if session_id:
+                connection.cancel(session_id)
+            connection.poison(f"turn_failed:{type(exc).__name__}")
+            _sessions.invalidate(key=connection.key, reason=f"turn_failed:{type(exc).__name__}")
 
         def _continue_session(
             self,
