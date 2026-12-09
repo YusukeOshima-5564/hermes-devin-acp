@@ -111,6 +111,43 @@ Rolling back is one variable: unset `HERMES_DEVIN_ACP_RESIDENT` (and
 persisted between Hermes runs, and a turn whose outcome is unknown — timeout,
 crash, cancellation — is never retried; the next turn starts clean.
 
+### Tool permissions
+
+Devin decides which tool calls it runs without asking, and this provider leaves
+that decision to the CLI's own `--permission-mode`. The default adds no flag, so
+nothing changes for existing users.
+
+| Mode | What runs without asking | Notes |
+|---|---|---|
+| `normal` (default) | read-only | no flag is passed; edits and commands ask |
+| `accept-edits` | edits as well | commands still ask |
+| `smart` | whatever Devin judges safe | destructive actions still ask |
+| `dangerous` | every tool | **no confirmation at all** |
+| `autonomous` | every tool inside Devin's sandbox | pair with `--sandbox`; needs the CLI to support it |
+
+Set it where you set the rest of the plugin's settings, or per environment:
+
+```bash
+hermes plugins config devin-acp          # "Devin permission mode: normal"
+export HERMES_DEVIN_ACP_PERMISSION_MODE=dangerous   # overrides the setting
+```
+
+`HERMES_DEVIN_ACP_ARGS` remains the raw escape hatch; an explicit
+`--permission-mode` there is never duplicated. **`dangerous` and `autonomous` let
+the agent run commands and change files in the session's working directory with
+no confirmation** — use them only in a directory you would hand to a shell. To
+roll back, set the mode back to `normal` or unset the variable.
+
+Hermes also has a say when Devin asks mid-turn (`session/request_permission`).
+By default Hermes answers `cancelled`, which is what this provider did before the
+setting existed. Opt in per kind, and the answer is `selected` only for those
+requests — never remembered, so nothing carries into another session:
+
+```bash
+hermes plugins config devin-acp     # "Hermes-side permission requests to approve"
+export HERMES_DEVIN_ACP_AUTO_APPROVE=execute   # or execute,edit,read
+```
+
 ## Update and uninstall
 
 Run the install command again to update. Remove only this provider with:

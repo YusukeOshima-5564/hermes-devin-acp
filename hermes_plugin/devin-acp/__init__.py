@@ -33,6 +33,18 @@ DEFAULT_ARGS: tuple[str, ...] = ("acp",)
 COMMAND_ENV_VARS: tuple[str, ...] = ("HERMES_DEVIN_ACP_COMMAND", "DEVIN_CLI_PATH")
 ARGS_ENV_VAR = "HERMES_DEVIN_ACP_ARGS"
 LOGIN_ARGS: tuple[str, ...] = ("auth", "login")
+PERMISSION_MODE_ENV_VAR = "HERMES_DEVIN_ACP_PERMISSION_MODE"
+PERMISSION_MODE_SETTING = "permission_mode"
+PERMISSION_MODES: tuple[str, ...] = ("normal", "accept-edits", "smart", "dangerous", "autonomous")
+DEFAULT_PERMISSION_MODE = "normal"
+#: Modes that let the agent act without asking — documented as dangerous, never a default.
+UNSAFE_PERMISSION_MODES: tuple[str, ...] = ("dangerous", "autonomous")
+AUTO_APPROVE_ENV_VAR = "HERMES_DEVIN_ACP_AUTO_APPROVE"
+AUTO_APPROVE_SETTING = "auto_approve_permissions"
+#: Permission request kinds Hermes may approve on Devin's behalf.
+PERMISSION_KINDS: tuple[str, ...] = ("execute", "edit", "read")
+#: ``plugins.entries.<id>.settings`` — the loader keys the entry by manifest key or name.
+PLUGIN_SETTING_IDS: tuple[str, ...] = ("devin-acp", "hermes-devin-acp")
 CLI_TIMEOUT_SECONDS = 8.0
 CATALOG_TTL_SECONDS = 300.0
 
@@ -56,6 +68,111 @@ def resolve_command() -> str:
         if value:
             return value
     return DEFAULT_COMMAND
+
+
+def plugin_setting(key: str, default: Any = None) -> Any:
+    """One value under ``plugins.entries.<id>.settings``, from the active profile's config.
+
+    Read on every call, so ``hermes plugins config devin-acp`` applies to the next spawn without a
+    restart. Unreadable config, a missing entry and a missing key all mean "not set".
+    """
+    try:
+        from collections.abc import Mapping
+
+        from hermes_cli.config import load_config_readonly
+
+        value: Any = load_config_readonly()
+    except Exception:  # noqa: BLE001 - an unreadable config means "not set", never a failed spawn
+        return default
+    for plugin_id in PLUGIN_SETTING_IDS:
+        candidate: Any = value
+        for segment in ("plugins", "entries", plugin_id, "settings", key):
+            if not isinstance(candidate, Mapping) or segment not in candidate:
+                candidate = None
+                break
+            candidate = candidate[segment]
+        if candidate is not None:
+            return candidate
+    return default
+
+
+def permission_mode() -> str:
+    """``devin --permission-mode`` value: explicit environment, then plugin setting, then normal.
+
+    An unknown value falls back to ``normal`` rather than reaching the CLI, and ``normal`` means the
+    flag is not passed at all — existing users keep byte-identical launch arguments.
+    """
+    for raw in (os.getenv(PERMISSION_MODE_ENV_VAR, ""), plugin_setting(PERMISSION_MODE_SETTING, "")):
+        mode = str(raw or "").strip().lower()
+        if mode:
+            return mode if mode in PERMISSION_MODES else DEFAULT_PERMISSION_MODE
+    return DEFAULT_PERMISSION_MODE
+
+
+def auto_approve_kinds() -> frozenset[str]:
+    """Permission request kinds Hermes answers ``selected`` for; empty means deny (the default)."""
+    raw = os.getenv(AUTO_APPROVE_ENV_VAR, "")
+    if not str(raw or "").strip():
+        raw = plugin_setting(AUTO_APPROVE_SETTING, "")
+    kinds = {part.strip().lower() for part in str(raw or "").replace(";", ",").split(",")}
+    return frozenset(kind for kind in kinds if kind in PERMISSION_KINDS)
+
+
+def with_permission_mode(args: list[str]) -> list[str]:
+    """Insert ``--permission-mode <mode>`` before the subcommand, never twice.
+
+    ``devin --permission-mode dangerous acp --model <id>``: global options precede the subcommand,
+    and ``--model`` stays after it.
+    """
+    mode = permission_mode()
+    if mode == DEFAULT_PERMISSION_MODE or "--permission-mode" in args:
+        return list(args)
+    index = args.index("acp") if "acp" in args else 0
+    return [*args[:index], "--permission-mode", mode, *args[index:]]
+
+
+def _permission_kind(params: dict[str, Any]) -> str:
+    """Which of ``execute``/``edit``/``read`` a ``session/request_permission`` is about."""
+    tool_call = params.get("toolCall") if isinstance(params.get("toolCall"), dict) else {}
+    for candidate in (tool_call.get("kind"), params.get("kind")):
+        kind = str(candidate or "").strip().lower()
+        if kind in PERMISSION_KINDS:
+            return kind
+    text = " ".join(str(tool_call.get(key) or "") for key in ("title", "name", "rawInput")).lower()
+    for kind, needles in (
+        ("read", ("read", "list", "glob", "grep", "search")),
+        ("edit", ("edit", "write", "create", "patch", "replace")),
+        ("execute", ("execute", "shell", "command", "run", "terminal", "bash")),
+    ):
+        if any(needle in text for needle in needles):
+            return kind
+    return ""
+
+
+def permission_reply(msg: dict[str, Any], *, allow: frozenset[str]) -> dict[str, Any] | None:
+    """The JSON-RPC answer that approves this permission request, or ``None`` to leave it refused.
+
+    ``None`` is the default path: Hermes' own client answers ``cancelled``, exactly as before this
+    provider had a setting. Approval picks the narrowest allow option the agent offered, preferring
+    ``allow_once`` so nothing is granted for the rest of the session by accident.
+    """
+    if not allow:
+        return None
+    params = msg.get("params") if isinstance(msg.get("params"), dict) else {}
+    if _permission_kind(params) not in allow:
+        return None
+    options = [option for option in params.get("options") or [] if isinstance(option, dict)]
+    allow_options = [option for option in options
+                     if str(option.get("kind") or "").strip().lower() in {"allow_once", "allow_always"}]
+    if not allow_options:
+        return None
+    chosen = next((option for option in allow_options
+                   if str(option.get("kind")).strip().lower() == "allow_once"), allow_options[0])
+    option_id = str(chosen.get("optionId") or chosen.get("id") or "").strip()
+    if not option_id:
+        return None
+    return {"jsonrpc": "2.0", "id": msg.get("id"),
+            "result": {"outcome": {"outcome": "selected", "optionId": option_id}}}
 
 
 def run_cli(
@@ -902,7 +1019,11 @@ def client_class() -> type:
 
         @property
         def _acp_args(self) -> list[str]:
-            return with_model_flag(self._base_acp_args, self._request_state.model)
+            # Permission mode is a global CLI option, so it goes before the subcommand; the model is
+            # a subcommand option and stays after it. Both are resolved per spawn, so a settings
+            # change applies to the next client without a restart.
+            base = with_permission_mode(self._base_acp_args)
+            return with_model_flag(base, self._request_state.model)
 
         @_acp_args.setter
         def _acp_args(self, value: list[str]) -> None:
@@ -933,6 +1054,33 @@ def client_class() -> type:
                 return self._run_prompt_with_sessions(prompt_text, timeout_seconds=timeout_seconds, model=model, **kwargs)
             finally:
                 self._request_state.model = ""
+
+        def _handle_server_message(
+            self,
+            msg: dict[str, Any],
+            *,
+            process: Any,
+            cwd: str,
+            text_parts: list[str] | None,
+            reasoning_parts: list[str] | None,
+            allow_file_requests: bool = True,
+        ) -> bool:
+            """Answer ``session/request_permission`` when the user opted in; otherwise defer.
+
+            Deferring means Hermes' own client answers ``cancelled`` — the behaviour every existing
+            user has. Approval is decided per request from the current setting, never remembered
+            here, so nothing carries into another session, conversation, model or workspace.
+            """
+            if str(msg.get("method") or "") == "session/request_permission":
+                reply = permission_reply(msg, allow=auto_approve_kinds())
+                if reply is not None and process.stdin is not None:
+                    process.stdin.write(json.dumps(reply) + "\n")
+                    process.stdin.flush()
+                    return True
+            return super()._handle_server_message(
+                msg, process=process, cwd=cwd, text_parts=text_parts,
+                reasoning_parts=reasoning_parts, allow_file_requests=allow_file_requests,
+            )
 
         def _create_chat_completion(self, *, messages: Any = None, tools: Any = None, **kwargs: Any) -> Any:
             """Remember the history and tool schemas: they decide whether a session may continue."""

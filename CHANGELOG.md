@@ -19,6 +19,15 @@ All notable changes to this project are documented here. This project follows
   `HERMES_DEVIN_ACP_MAX_PROCESSES` (default 4, least recently used closed).
 - `diagnostics()` on the plugin module: recovery state per process and session,
   with no prompt text and no credentials.
+- A `permission_mode` setting (and `HERMES_DEVIN_ACP_PERMISSION_MODE`) that is
+  passed as `devin --permission-mode <mode> acp`, so tool calls stop being refused
+  when the user asks for it. `normal` stays the default and passes no flag at all;
+  `dangerous` and `autonomous` are documented as unsafe and never defaulted.
+- An `auto_approve_permissions` setting (and `HERMES_DEVIN_ACP_AUTO_APPROVE`) that
+  lets Hermes answer `session/request_permission` with `selected` for the listed
+  kinds (`execute`, `edit`, `read`). Empty by default, so every request is still
+  answered `cancelled`, and an approval is decided per request — it is never
+  remembered across sessions.
 
 ### Fixed
 

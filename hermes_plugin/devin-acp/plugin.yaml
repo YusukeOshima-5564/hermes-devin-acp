@@ -5,3 +5,27 @@ description: Use a Devin subscription as a Hermes model provider via ACP
 author: Rafael Affonso and contributors
 license: MIT
 requires_hermes: ">=0.23.2"
+config_schema:
+  permission_mode:
+    type: string
+    default: normal
+    choices: [normal, accept-edits, smart, dangerous, autonomous]
+    label: Devin permission mode
+    description: >-
+      Passed to the CLI as `devin --permission-mode <mode> acp`, so Devin decides which tool calls it
+      runs without asking. `normal` (the default) adds no flag at all and keeps today's behaviour:
+      read-only is automatic, edits and commands ask, and Hermes answers a permission request with
+      `cancelled`. `accept-edits` also applies edits, `smart` auto-approves what Devin judges safe,
+      `dangerous` approves every tool, and `autonomous` requires Devin's own sandbox. `dangerous` and
+      `autonomous` let the agent run commands and change files in the session's working directory
+      without asking: use them only in a directory you would hand to a shell. The environment
+      variable HERMES_DEVIN_ACP_PERMISSION_MODE overrides this setting.
+  auto_approve_permissions:
+    type: string
+    default: ""
+    label: Hermes-side permission requests to approve
+    description: >-
+      Which ACP permission requests Hermes itself approves when Devin asks mid-turn, as a
+      comma-separated list of `execute`, `edit`, `read`. Empty (the default) answers every request
+      with `cancelled`, which is what this provider did before the setting existed. Approval is per
+      session: it never carries into another session, conversation, model or working directory.

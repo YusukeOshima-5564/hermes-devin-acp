@@ -196,6 +196,27 @@ def _acp(argv: list[str]) -> int:
                 return msg.get("params") or {}
             _log({"kind": "ignored_mid_prompt", "t": time.time(), "pid": pid, "method": msg.get("method")})
 
+    def _await_response(request_id: object, timeout: float = 5.0) -> dict:
+        """Wait for the client's answer to one server->client request (a permission prompt)."""
+        deadline = time.time() + timeout
+        while time.time() < deadline:
+            try:
+                raw = inbox.get_nowait()
+            except queue.Empty:
+                time.sleep(0.001)
+                continue
+            if raw is None:
+                inbox.put(None)
+                return {}
+            try:
+                msg = json.loads(raw)
+            except ValueError:
+                continue
+            _log_in(raw, msg)
+            if msg.get("id") == request_id:
+                return msg
+        return {}
+
     threading.Thread(target=_reader, daemon=True).start()
     _log({"kind": "process", "event": "start", "t": time.time(), "pid": pid, "argv": argv, "model": model})
     while True:
@@ -264,6 +285,27 @@ def _acp(argv: list[str]) -> int:
                 continue
             if cancel is None and prompt_error == "silent":
                 continue
+            permission_kind = _control("permission_kind", "")
+            if permission_kind:
+                permission_id = f"perm-{request_id}"
+                _send_bytes({
+                    "jsonrpc": "2.0", "id": permission_id, "method": "session/request_permission",
+                    "params": {
+                        "sessionId": session_id,
+                        "toolCall": {"title": f"{permission_kind} something", "kind": permission_kind},
+                        "options": [
+                            {"optionId": "allow-once", "name": "Allow once", "kind": "allow_once"},
+                            {"optionId": "allow-always", "name": "Always allow", "kind": "allow_always"},
+                            {"optionId": "reject-once", "name": "Reject", "kind": "reject_once"},
+                        ],
+                    },
+                })
+                answer = _await_response(permission_id)
+                outcome = (answer.get("result") or {}).get("outcome") or {}
+                _log({"kind": "permission", "t": time.time(), "pid": pid, "sessionId": session_id,
+                      "requested": permission_kind, "outcome": outcome.get("outcome") or "no_answer",
+                      "optionId": outcome.get("optionId") or ""})
+
             if tool_call:
                 text = f"<tool_call>{tool_call}</tool_call>"
             elif echo:
@@ -321,7 +363,27 @@ def _acp(argv: list[str]) -> int:
 
 
 def main(argv: list[str]) -> int:
-    _log({"kind": "cli", "cli": argv[:2], "has_gh_token": "GH_TOKEN" in os.environ, "t": time.time(), "pid": os.getpid()})
+    # The real CLI takes global options before the subcommand (``devin --permission-mode X acp``),
+    # so the fake accepts and records them, then dispatches on the subcommand that remains.
+    raw = list(argv)
+    permission_mode = ""
+    stripped: list[str] = []
+    index = 0
+    while index < len(raw):
+        argument = raw[index]
+        if argument == "--permission-mode" and index + 1 < len(raw):
+            permission_mode = raw[index + 1]
+            index += 2
+            continue
+        if argument.startswith("--permission-mode="):
+            permission_mode = argument.split("=", 1)[1]
+            index += 1
+            continue
+        stripped.append(argument)
+        index += 1
+    _log({"kind": "cli", "cli": stripped[:2], "launch_argv": raw, "permission_mode": permission_mode,
+          "has_gh_token": "GH_TOKEN" in os.environ, "t": time.time(), "pid": os.getpid()})
+    argv = stripped
     if argv[:2] == ["auth", "status"]:
         sys.stdout.write("Logged in as tester@example.com\n  Credentials path: /tmp/fake/credentials.toml\n" if _logged_in() else LOGGED_OUT_TEXT)
         return 0
