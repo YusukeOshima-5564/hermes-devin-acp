@@ -3,6 +3,32 @@
 All notable changes to this project are documented here. This project follows
 [Semantic Versioning](https://semver.org/).
 
+## [Unreleased]
+
+### Added
+
+- Opt-in resident transport (`HERMES_DEVIN_ACP_RESIDENT=1`): one `devin acp`
+  process, initialized once, reused across turns. Measured against the fake CLI,
+  three turns drop from three spawns and three handshakes to one each.
+- Opt-in session reuse (`HERMES_DEVIN_ACP_SESSION_REUSE=1`): a conversation keeps
+  its ACP session, and a continued turn sends only the messages the session has
+  not seen — the assistant reply it produced is never re-sent. Model, workspace,
+  tool schema, system instruction, edited or compressed history, failed turns and
+  restarted processes all open a fresh session with the full history.
+- Bounded resources: `HERMES_DEVIN_ACP_IDLE_TIMEOUT` (default 900 s) and
+  `HERMES_DEVIN_ACP_MAX_PROCESSES` (default 4, least recently used closed).
+- `diagnostics()` on the plugin module: recovery state per process and session,
+  with no prompt text and no credentials.
+
+### Fixed
+
+- A turn whose outcome is unknown (timeout, crash, cancellation) is never retried:
+  the turn is cancelled, its session invalidated and the process retired, so the
+  next turn starts clean and an old session id is never reused.
+- The fake CLI used by the tests resolves on Windows (it was an extension-less
+  bash shim, so the tests silently ran a real, authenticated `devin.EXE`), and CI
+  now runs a Windows job.
+
 ## [0.3.2] - 2026-12-05
 
 ### Fixed

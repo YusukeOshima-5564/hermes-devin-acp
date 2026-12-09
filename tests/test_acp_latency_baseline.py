@@ -160,3 +160,44 @@ def test_resident_process_removes_the_spawn_and_initialize_cost(providers, fake_
     finally:
         sys.modules[type(profile).__module__].close_residents()
         client.close()
+
+@pytest.mark.skipif(
+    os.environ.get("ACPTEST_REAL_DEVIN") != "1",
+    reason="opt-in: needs an authenticated Devin CLI and spends real quota",
+)
+def test_real_cli_compares_the_three_transports(providers, tmp_path, monkeypatch):
+    """Stateless vs resident vs resident+reuse against the real CLI, two turns each.
+
+    Nothing is asserted about the timings — they are reported. What the run proves is that all
+    three transports complete a real turn and answer, which is the compatibility boundary #7 owes.
+    """
+    from hermes_cli.auth import resolve_external_process_provider_credentials
+
+    command = shutil.which("devin")
+    assert command, "devin must be on PATH"
+    profile = providers.get_provider_profile("devin-acp")
+    creds = resolve_external_process_provider_credentials("devin-acp")
+    rows: list[str] = []
+
+    for label, resident, reuse in (("stateless", "0", "0"), ("resident", "1", "0"), ("resident+reuse", "1", "1")):
+        monkeypatch.setenv("HERMES_DEVIN_ACP_RESIDENT", resident)
+        monkeypatch.setenv("HERMES_DEVIN_ACP_SESSION_REUSE", reuse)
+        client = profile.create_client(
+            api_key=creds["api_key"], base_url=creds["base_url"], command=command,
+            args=creds["args"], acp_cwd=str(tmp_path),
+        )
+        history: list[dict] = []
+        timings: list[float] = []
+        for turn in range(2):
+            history.append({"role": "user", "content": f"Reply with exactly: pong {turn}"})
+            started = time.perf_counter()
+            response = client.chat.completions.create(
+                model="claude-opus-medium", messages=list(history), timeout=120)
+            timings.append(time.perf_counter() - started)
+            content = response.choices[0].message.content or ""
+            assert content.strip(), f"{label} returned an empty answer"
+            history.append({"role": "assistant", "content": content})
+        rows.append(f"{label:<15} " + ", ".join(f"{value * 1000:.0f} ms" for value in timings))
+        client.close()
+
+    print("\nreal CLI per-turn wall clock:\n" + "\n".join(rows))

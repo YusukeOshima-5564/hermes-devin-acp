@@ -80,6 +80,37 @@ or `--cloud`. Set `HERMES_HOME` if Hermes uses a non-default data directory and
 To install a specific provider release through the remote installer, set
 `HERMES_DEVIN_ACP_VERSION`, for example `v0.3.2`.
 
+### Keeping the CLI warm (opt-in)
+
+By default every model call starts its own `devin acp` process, which is simple
+and stateless. Two opt-in transports cut that fixed cost; both are off unless you
+ask for them, and either can be turned off again by unsetting the variable.
+
+```bash
+export HERMES_DEVIN_ACP_RESIDENT=1        # one process, initialized once, reused across turns
+export HERMES_DEVIN_ACP_SESSION_REUSE=1   # also keep the ACP session for the same conversation
+```
+
+`SESSION_REUSE` needs `RESIDENT` and only continues a session when the history
+Hermes sends is provably the continuation of what that session produced — the
+assistant reply it gave, plus any tool results, plus one new user message. A
+different model, workspace, tool schema, system instruction, edited or compressed
+history, a failed turn, or a process that was restarted all open a fresh session
+with the full history instead. A continued turn sends only the messages the
+session has not seen.
+
+Limits and knobs for the resident transport:
+
+```bash
+export HERMES_DEVIN_ACP_IDLE_TIMEOUT=900   # seconds unused before the process is closed
+export HERMES_DEVIN_ACP_MAX_PROCESSES=4    # least recently used is closed past this
+```
+
+Rolling back is one variable: unset `HERMES_DEVIN_ACP_RESIDENT` (and
+`HERMES_DEVIN_ACP_SESSION_REUSE`) to return to the stateless path. Nothing is
+persisted between Hermes runs, and a turn whose outcome is unknown — timeout,
+crash, cancellation — is never retried; the next turn starts clean.
+
 ## Update and uninstall
 
 Run the install command again to update. Remove only this provider with:
@@ -106,6 +137,20 @@ same command.
 
 **The provider is absent from `/model`** — restart Hermes after installation and
 verify that `HERMES_HOME` points to the same Hermes installation you run.
+
+**A turn timed out or the CLI crashed** — the plugin cancels the turn, retires the
+process and drops the session; the next turn starts a new process and a new
+session. Nothing is retried automatically, so a prompt that may already have run
+is never run twice.
+
+**Answers seem to ignore earlier turns with session reuse on** — the session was
+dropped and a fresh one received the full history, which is the conservative
+path. Check the reason with the diagnostics below before assuming a bug.
+
+**Inspecting recovery state** — `devin_acp.diagnostics()` (the plugin module)
+reports each resident process's `pid`, `generation`, `healthy`/`reason`,
+`idle_seconds`, each session's `state`/`reason`, and the active limits. It never
+contains prompt text or credentials.
 
 ## How it works
 

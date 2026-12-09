@@ -75,6 +75,26 @@ jobs:
           HERMES_HOME="$RUNNER_TEMP/hermes-home" bash uninstall.sh
           test ! -e "$RUNNER_TEMP/hermes-home/plugins/model-providers/devin-acp"
 
+  hermes-integration-windows:
+    # Same contract checks on Windows: PATH resolution, process spawn, pipes and the resident
+    # transport all behave differently there, and this epic targets Windows first.
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/checkout@v7
+        with:
+          repository: NousResearch/hermes-agent
+          ref: v0.23.2
+          path: hermes-agent
+      - uses: actions/setup-python@v7
+        with:
+          python-version: '3.12'
+      - run: python -m pip install pytest "openai==2.24.0" "ruamel.yaml==0.18.17" pyyaml requests
+      - run: python -m pytest -q tests/test_hermes_integration.py tests/test_acp_latency_baseline.py tests/test_acp_resident.py tests/test_acp_sessions.py tests/test_acp_resilience.py
+        env:
+          HERMES_AGENT_ROOT: ${{ github.workspace }}/hermes-agent
+          HERMES_DEVIN_ACP_REQUIRE_HERMES: '1'
+
   shellcheck:
     runs-on: ubuntu-latest
     steps:

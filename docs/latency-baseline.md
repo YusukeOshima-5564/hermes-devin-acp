@@ -241,3 +241,49 @@ that bug was found by the idle test before it shipped.
 `generation`, `healthy`, `reason`, `idle_seconds`, plus each session's `state`/`reason` and the
 active limits. `tests/test_acp_resilience.py` pins all of it, including a check that a distinctive
 prompt and `GH_TOKEN` never appear in the output.
+
+## ACP-06: the real CLI, and what this sample can and cannot say
+
+Run on the Windows box against an authenticated `devin 3000.16.16`, Hermes
+`v1.0.0+251`, two turns per transport, one run each
+(`ACPTEST_REAL_DEVIN=1 pytest -q tests/test_acp_latency_baseline.py -s -k three_transports`):
+
+| transport | turn 1 | turn 2 |
+|---|---|---|
+| stateless | 4216 ms | 6888 ms |
+| resident | 3684 ms | 2969 ms |
+| resident + reuse | 3558 ms | 2354 ms |
+
+**Verdict: inconclusive on latency.** Six prompts total, one run per transport, and
+the spread between two identical stateless turns (4216 vs 6888 ms) is larger than the
+difference between the transports. Devin's own inference dominates a real turn, and a
+single sample cannot separate it from the fixed cost. What this run does establish is
+the compatibility boundary: all three transports complete a real turn, answer, and
+leave the account usable — and the harness is ready for the N≥5-per-transport run that
+would settle the latency question.
+
+To settle it, run the same command five times and compare medians per transport; the
+mock numbers above already show the structure that should survive (one spawn, one
+handshake, one session instead of one each per turn).
+
+### Compatibility boundary (verified here, or explicitly not)
+
+| Item | Status |
+|---|---|
+| Hermes `v1.0.0+251.g0fb1308.dirty` (git install) | exercised, mock and real |
+| Hermes `v0.23.2` (CI pinned minimum) | CI: ubuntu and Windows integration jobs |
+| Devin CLI `3000.16.16` | real turns: stateless, resident, resident + reuse |
+| ACP protocol v1 (`initialize` → `session/new` → `session/prompt`, `session/update`, `session/cancel`) | exercised against the mock; cancel against the real CLI **not** exercised |
+| Long-running soak (hours), file-descriptor counts | not measured; 30 consecutive turns are covered by a test |
+| macOS | CI only (plain matrix); the ACP transports are not exercised there |
+
+### Known residual risks
+
+- The resident transport leans on `ACPClient` internals (`_session`, `_spawn`,
+  `_handle_server_message`, `_request_error`, `early_exit_error`,
+  `_terminate_process`). An upstream rename is caught by
+  `test_strict_stubs_match_real_hermes_classes`, but the plugin cannot be immune to
+  a behaviour change there.
+- Session reuse is conservative: tool-call turns continue only when the call ids
+  match exactly, and anything unusual opens a fresh session. Correctness over
+  cache-hit rate, as the epic requires.

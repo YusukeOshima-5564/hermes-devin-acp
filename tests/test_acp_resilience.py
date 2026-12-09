@@ -213,3 +213,22 @@ def test_a_busy_session_is_not_handed_out(plugin_module):
     second, verdict = registry.claim(messages=continuation, **claim)
     assert second is None and verdict == "no_reusable_session"
     assert [row["state"] for row in registry.snapshot()] == ["in-flight"]
+
+def test_thirty_turns_do_not_accumulate_processes_or_sessions(client, fake_devin, monkeypatch):
+    """Long-running check: residency must stay flat over many turns, not grow per turn."""
+    instance, module, control = client
+    monkeypatch.setenv("HERMES_DEVIN_ACP_SESSION_REUSE", "1")
+    set_control(control, echo="1")
+
+    history: list[dict] = []
+    for turn in range(30):
+        history.append({"role": "user", "content": f"turn {turn}"})
+        answer = instance.chat.completions.create(model=MODEL, messages=list(history), timeout=60)
+        history.append({"role": "assistant", "content": answer.choices[0].message.content})
+
+    summary = summarize(read_events(fake_devin.log))
+    assert summary["counts"]["spawn"] == 1, "one process for thirty turns"
+    assert summary["counts"]["session/new"] == 1, "one session for thirty turns"
+    assert summary["counts"]["session/prompt"] == 30
+    assert module.resident_count() == 1
+    assert len(module.session_registry().snapshot()) == 1
