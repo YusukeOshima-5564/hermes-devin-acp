@@ -202,7 +202,7 @@ def test_a_busy_session_is_not_handed_out(plugin_module):
         key=("k",), session_id="s-1", model=MODEL, tools_fingerprint="tools", cwd="c:/w",
         generation=1, messages=messages, response="pong",
     )
-    claim = dict(key=("k",), model=MODEL, tools_fingerprint="tools", cwd="c:/w", generation=1)
+    claim = {"key": ("k",), "model": MODEL, "tools_fingerprint": "tools", "cwd": "c:/w", "generation": 1}
     continuation = plugin_module.messages_fingerprint(
         [{"role": "user", "content": "first"}, {"role": "assistant", "content": "pong"},
          {"role": "user", "content": "second"}]
