@@ -256,6 +256,8 @@ DEFAULT_IDLE_TIMEOUT_SECONDS = 900.0
 DEFAULT_MAX_PROCESSES = 4
 _generations = itertools.count(1)
 RESIDENT_INIT_TIMEOUT_SECONDS = 30.0
+#: How long a cancelled turn may take to acknowledge before the process is retired.
+CANCEL_GRACE_SECONDS = 2.0
 #: ACP v1 handshake, kept local so the plugin depends on no private Hermes constant.
 INITIALIZE_PARAMS: dict[str, Any] = {
     "protocolVersion": 1,
@@ -338,6 +340,7 @@ class ResidentACPConnection:
         self.last_used = time.monotonic()
         self.healthy = True
         self.reason = ""
+        self.last_request_id: int | None = None
         with client._active_process_lock:
             client._active_processes.add(self.proc)
             client.is_closed = False
@@ -366,6 +369,25 @@ class ResidentACPConnection:
         self.healthy = False
         self.reason = reason
         self.client._terminate_process(self.proc)
+
+    def await_cancel_ack(self, grace_seconds: float = CANCEL_GRACE_SECONDS) -> bool:
+        """Wait for the agent to answer the cancelled request, so the cancel is actually delivered.
+
+        ``cancel`` is cooperative: terminating the child straight after writing the notification
+        races it, and the agent never sees it. The wait is bounded and only happens on a turn that
+        already timed out.
+        """
+        if self.last_request_id is None or self.proc.poll() is not None:
+            return False
+        deadline = time.monotonic() + grace_seconds
+        while time.monotonic() < deadline and self.proc.poll() is None:
+            try:
+                message = self._inbox.get(timeout=0.05)
+            except queue.Empty:
+                continue
+            if message.get("id") == self.last_request_id:
+                return True
+        return False
 
     def cancel(self, session_id: str) -> None:
         """Ask the agent to stop a turn, the ACP way: a ``session/cancel`` notification."""
@@ -411,6 +433,7 @@ class ResidentACPConnection:
     ) -> Any:
         """Send one request and return its result, consuming the notifications it triggers."""
         request_id = next(self._ids)
+        self.last_request_id = request_id
         try:
             self.proc.stdin.write(json.dumps({"jsonrpc": "2.0", "id": request_id, "method": method, "params": params}) + "\n")
             self.proc.stdin.flush()
@@ -990,6 +1013,7 @@ def client_class() -> type:
                 return
             if session_id:
                 connection.cancel(session_id)
+                connection.await_cancel_ack()
             connection.poison(f"turn_failed:{type(exc).__name__}")
             _sessions.invalidate(key=connection.key, reason=f"turn_failed:{type(exc).__name__}")
 

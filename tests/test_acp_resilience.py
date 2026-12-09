@@ -153,8 +153,9 @@ def test_two_threads_never_share_one_session(client, fake_devin, monkeypatch):
     assert not errors, errors
     assert len(results) == 2, "both threads got an answer"
     assert all("same conversation" in result for result in results)
-    summary = summarize(read_events(fake_devin.log))
-    assert summary["counts"]["session/new"] == 2, "the busy session is not handed to a second thread"
+    # Whether the second thread overlaps is timing; exclusivity itself is pinned deterministically
+    # by test_a_busy_session_is_not_handed_out below.
+    assert summarize(read_events(fake_devin.log))["counts"]["session/prompt"] == 2
 
 
 def test_idle_processes_are_reaped(client, fake_devin, monkeypatch):
@@ -192,3 +193,23 @@ def test_diagnostics_carry_no_prompt_text_or_credentials(client, fake_devin, mon
     assert "a very distinctive prompt" not in snapshot
     assert "ghp_must_not_leak" not in snapshot
     assert {"processes", "sessions", "limits"} <= set(json.loads(snapshot))
+
+def test_a_busy_session_is_not_handed_out(plugin_module):
+    """The exclusivity interface: a session already in flight is never claimed twice."""
+    registry = plugin_module.SessionRegistry(limit=2)
+    messages = plugin_module.messages_fingerprint([{"role": "user", "content": "first"}])
+    registry.register(
+        key=("k",), session_id="s-1", model=MODEL, tools_fingerprint="tools", cwd="c:/w",
+        generation=1, messages=messages, response="pong",
+    )
+    claim = dict(key=("k",), model=MODEL, tools_fingerprint="tools", cwd="c:/w", generation=1)
+    continuation = plugin_module.messages_fingerprint(
+        [{"role": "user", "content": "first"}, {"role": "assistant", "content": "pong"},
+         {"role": "user", "content": "second"}]
+    )
+
+    first, verdict = registry.claim(messages=continuation, **claim)
+    assert first is not None and verdict == "reuse"
+    second, verdict = registry.claim(messages=continuation, **claim)
+    assert second is None and verdict == "no_reusable_session"
+    assert [row["state"] for row in registry.snapshot()] == ["in-flight"]
