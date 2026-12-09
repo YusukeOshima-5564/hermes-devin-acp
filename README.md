@@ -186,6 +186,12 @@ Hermes' provider setup reports the same login state from `devin auth status`.
 — run `hermes update`. If Hermes lives outside `$HERMES_HOME/hermes-agent`, set
 `HERMES_AGENT_ROOT` before installing.
 
+**`Devin ACP does not offer model '<id>'; using the session default`** — the id
+reached the CLI but the ACP server does not serve it. Family ids and slugs
+(`swe-2-1`, `swe-2.1`) are rejected; a variant id works (`swe-2-1-medium`,
+`swe-2-1-high`). Check `devin models list --format json` for the `model_uid`
+values.
+
 **`Devin ACP session/prompt failed: Please log in to use Devin`** — the CLI
 session expired; run `devin auth login` again. Hermes' sign-in hints name the
 same command.
@@ -206,6 +212,23 @@ path. Check the reason with the diagnostics below before assuming a bug.
 reports each resident process's `pid`, `generation`, `healthy`/`reason`,
 `idle_seconds`, each session's `state`/`reason`, and the active limits. It never
 contains prompt text or credentials.
+
+## Measuring it yourself
+
+`scripts/e2e_real.py` runs one conversation script through the three transports
+and reports wall time, characters sent, process starts and ACP requests. It needs
+an authenticated CLI and spends the account's plan, so it is never run in CI:
+
+```bash
+HERMES_AGENT_ROOT=/path/to/hermes-agent python scripts/e2e_real.py \
+  --model swe-2-1-medium --turns 3 --json out.json
+# or one turn, one transport, repeated:
+python scripts/e2e_real.py --model swe-2-1-medium --only plain --configs resident
+```
+
+Results from one machine are in `docs/e2e-report.md`; the raw runs are in
+`docs/e2e-real/`. Read the sample size before quoting a number: at n=3 the model's
+own thinking time is larger than the transport difference.
 
 ## How it works
 

@@ -3,7 +3,10 @@
 All notable changes to this project are documented here. This project follows
 [Semantic Versioning](https://semver.org/).
 
-## [Unreleased]
+## [0.4.0] - 2026-12-09
+
+Everything below is opt-in: with no environment variable and no setting, the
+provider behaves exactly as 0.3.2 did.
 
 ### Added
 

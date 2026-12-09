@@ -1,0 +1,82 @@
+{
+  "model": "swe-2-1-medium",
+  "turns": 2,
+  "stream": false,
+  "only": "",
+  "devin": "devin 3000.16.16 (37875ab7ce1e)",
+  "configs": {
+    "stateless": {
+      "rows": [
+        {
+          "turn": 0,
+          "name": "plain",
+          "seconds": 5.672,
+          "prompt_chars": 451,
+          "sent_chars": 451,
+          "answer": "READY",
+          "error": "",
+          "tool_calls": [],
+          "first_message": -1000,
+          "first_thought": -1000
+        },
+        {
+          "turn": 1,
+          "name": "recall",
+          "seconds": 7.282,
+          "prompt_chars": 542,
+          "sent_chars": 542,
+          "answer": "READY",
+          "error": "",
+          "tool_calls": [],
+          "first_message": -1000,
+          "first_thought": -1000
+        }
+      ],
+      "spawns": 2,
+      "requests": {},
+      "errors": 0,
+      "p50": 5.672,
+      "p95": 7.282,
+      "mean": 6.477
+    },
+    "reuse": {
+      "rows": [
+        {
+          "turn": 0,
+          "name": "plain",
+          "seconds": 9.766,
+          "prompt_chars": 451,
+          "sent_chars": 451,
+          "answer": "READY",
+          "error": "",
+          "tool_calls": [],
+          "first_message": -1000,
+          "first_thought": -1000
+        },
+        {
+          "turn": 1,
+          "name": "recall",
+          "seconds": 2.64,
+          "prompt_chars": 542,
+          "sent_chars": 154,
+          "answer": "READY",
+          "error": "",
+          "tool_calls": [],
+          "first_message": -1000,
+          "first_thought": -1000
+        }
+      ],
+      "spawns": 1,
+      "requests": {
+        "initialize": 1,
+        "session/new": 1,
+        "session/set_config_option": 1,
+        "session/prompt": 2
+      },
+      "errors": 0,
+      "p50": 2.64,
+      "p95": 9.766,
+      "mean": 6.203
+    }
+  }
+}

@@ -1,0 +1,82 @@
+{
+  "model": "swe-2-1-medium",
+  "turns": 1,
+  "stream": false,
+  "only": "plain",
+  "devin": "devin 3000.16.16 (37875ab7ce1e)",
+  "configs": {
+    "stateless": {
+      "rows": [
+        {
+          "turn": 0,
+          "name": "plain",
+          "seconds": 5.906,
+          "prompt_chars": 451,
+          "answer": "READY",
+          "error": "",
+          "tool_calls": [],
+          "first_message": -1000,
+          "first_thought": -1000
+        }
+      ],
+      "spawns": 1,
+      "requests": {},
+      "errors": 0,
+      "p50": 5.906,
+      "p95": 5.906,
+      "mean": 5.906
+    },
+    "resident": {
+      "rows": [
+        {
+          "turn": 0,
+          "name": "plain",
+          "seconds": 5.188,
+          "prompt_chars": 451,
+          "answer": "READY",
+          "error": "",
+          "tool_calls": [],
+          "first_message": -1000,
+          "first_thought": -1000
+        }
+      ],
+      "spawns": 1,
+      "requests": {
+        "initialize": 1,
+        "session/new": 1,
+        "session/set_config_option": 1,
+        "session/prompt": 1
+      },
+      "errors": 0,
+      "p50": 5.188,
+      "p95": 5.188,
+      "mean": 5.188
+    },
+    "reuse": {
+      "rows": [
+        {
+          "turn": 0,
+          "name": "plain",
+          "seconds": 3.235,
+          "prompt_chars": 451,
+          "answer": "READY",
+          "error": "",
+          "tool_calls": [],
+          "first_message": -1000,
+          "first_thought": -1000
+        }
+      ],
+      "spawns": 1,
+      "requests": {
+        "initialize": 1,
+        "session/new": 1,
+        "session/set_config_option": 1,
+        "session/prompt": 1
+      },
+      "errors": 0,
+      "p50": 3.235,
+      "p95": 3.235,
+      "mean": 3.235
+    }
+  }
+}

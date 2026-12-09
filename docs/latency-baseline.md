@@ -29,7 +29,7 @@ machine cannot fail the build.
 | | |
 |---|---|
 | Hermes | `v1.0.0+251.g0fb1308.dirty` (2026.9.24), install method `git` |
-| Plugin | `hermes-devin-acp` 0.3.2 (the code in this tree) |
+| Plugin | `hermes-devin-acp` 0.4.0 (the code in this tree) |
 | Devin CLI | `3000.16.16` — **not exercised** by the mock run |
 | Python | 3.12.13 |
 | OS | Windows 11 (10.0.26300) |

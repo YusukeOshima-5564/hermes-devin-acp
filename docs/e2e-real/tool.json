@@ -1,0 +1,97 @@
+{
+  "model": "swe-2-1-medium",
+  "turns": 3,
+  "stream": false,
+  "only": "tool",
+  "devin": "devin 3000.16.16 (37875ab7ce1e)",
+  "configs": {
+    "stateless": {
+      "rows": [
+        {
+          "turn": 0,
+          "name": "tool",
+          "seconds": 14.703,
+          "prompt_chars": 851,
+          "answer": "",
+          "error": "",
+          "tool_calls": [
+            {
+              "name": "shell",
+              "arguments": "{\"command\":\"echo hi\"}"
+            }
+          ],
+          "first_message": -1000,
+          "first_thought": -1000
+        }
+      ],
+      "spawns": 1,
+      "requests": {},
+      "errors": 0,
+      "p50": 14.703,
+      "p95": 14.703,
+      "mean": 14.703
+    },
+    "resident": {
+      "rows": [
+        {
+          "turn": 0,
+          "name": "tool",
+          "seconds": 49.953,
+          "prompt_chars": 851,
+          "answer": "",
+          "error": "",
+          "tool_calls": [
+            {
+              "name": "shell",
+              "arguments": "{\"command\":\"echo hi\"}"
+            }
+          ],
+          "first_message": -1000,
+          "first_thought": -1000
+        }
+      ],
+      "spawns": 1,
+      "requests": {
+        "initialize": 1,
+        "session/new": 1,
+        "session/set_config_option": 1,
+        "session/prompt": 1
+      },
+      "errors": 0,
+      "p50": 49.953,
+      "p95": 49.953,
+      "mean": 49.953
+    },
+    "reuse": {
+      "rows": [
+        {
+          "turn": 0,
+          "name": "tool",
+          "seconds": 20.766,
+          "prompt_chars": 851,
+          "answer": "",
+          "error": "",
+          "tool_calls": [
+            {
+              "name": "shell",
+              "arguments": "{\"command\":\"echo hi\"}"
+            }
+          ],
+          "first_message": -1000,
+          "first_thought": -1000
+        }
+      ],
+      "spawns": 1,
+      "requests": {
+        "initialize": 1,
+        "session/new": 1,
+        "session/set_config_option": 1,
+        "session/prompt": 1
+      },
+      "errors": 0,
+      "p50": 20.766,
+      "p95": 20.766,
+      "mean": 20.766
+    }
+  }
+}
