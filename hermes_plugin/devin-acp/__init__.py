@@ -442,19 +442,94 @@ def session_reuse_enabled() -> bool:
     return resident_enabled() and os.getenv(SESSION_REUSE_ENV_VAR, "").strip().lower() in {"1", "true", "yes", "on"}
 
 
-def messages_fingerprint(messages: list[dict[str, Any]] | None) -> tuple[tuple[str, str], ...]:
-    """Comparable form of the history Hermes sends: role plus text, nothing else."""
-    rows: list[tuple[str, str]] = []
+def message_text(message: dict[str, Any]) -> str:
+    """The text of one chat message, whatever shape its content arrived in."""
+    content = message.get("content")
+    if isinstance(content, list):
+        return "".join(str(part.get("text") or "") for part in content if isinstance(part, dict))
+    return str(content or "")
+
+
+def message_tool_calls(message: dict[str, Any]) -> tuple[tuple[str, str, str], ...]:
+    """``(id, name, arguments)`` per tool call on an assistant message, in order."""
+    calls: list[tuple[str, str, str]] = []
+    for call in message.get("tool_calls") or []:
+        if not isinstance(call, dict):
+            continue
+        function = call.get("function") if isinstance(call.get("function"), dict) else {}
+        calls.append((str(call.get("id") or ""), str(function.get("name") or ""), str(function.get("arguments") or "")))
+    return tuple(calls)
+
+
+def messages_fingerprint(messages: list[dict[str, Any]] | None) -> tuple[tuple[str, str, tuple, str], ...]:
+    """Comparable form of the history Hermes sends: role, text, tool calls, tool result id.
+
+    Tool calls and their ids are part of the fingerprint because a tool round trip is exactly the
+    part a prefix check on text alone would miss: the assistant's tool call and the tool result
+    that answers it must stay paired.
+    """
+    rows: list[tuple[str, str, tuple, str]] = []
     for message in messages or []:
         if not isinstance(message, dict):
             continue
-        content = message.get("content")
-        if isinstance(content, list):
-            text = "".join(str(part.get("text") or "") for part in content if isinstance(part, dict))
-        else:
-            text = str(content or "")
-        rows.append((str(message.get("role") or "").strip().lower(), text))
+        rows.append((
+            str(message.get("role") or "").strip().lower(),
+            message_text(message),
+            message_tool_calls(message),
+            str(message.get("tool_call_id") or ""),
+        ))
     return tuple(rows)
+
+
+def system_fingerprint(messages: list[dict[str, Any]] | None) -> tuple[str, ...]:
+    """The system instructions in force for this request, so a dynamic change is visible."""
+    return tuple(message_text(m) for m in messages or [] if isinstance(m, dict) and m.get("role") == "system")
+
+
+_DELTA_ROLE_LABELS = {"system": "System", "user": "User", "assistant": "Assistant", "tool": "Tool", "context": "Context"}
+
+
+def _delta_text(content: Any) -> str:
+    """Hermes' own content rendering, kept local so a delta imports no private helper.
+
+    ``tests/test_acp_sessions.py`` pins it against ``_format_messages_as_prompt`` from the real
+    Hermes checkout, so a drift upstream fails a test instead of silently changing the transcript.
+    """
+    if content is None:
+        return ""
+    if isinstance(content, dict):
+        if "text" in content:
+            return str(content.get("text") or "").strip()
+        inner = content.get("content")
+        return inner.strip() if isinstance(inner, str) else json.dumps(content, ensure_ascii=True)
+    if isinstance(content, list):
+        parts = [
+            item if isinstance(item, str) else item["text"].strip()
+            for item in content
+            if isinstance(item, str) or (isinstance(item, dict) and isinstance(item.get("text"), str) and item["text"].strip())
+        ]
+        return "\n".join(parts).strip()
+    return str(content).strip()
+
+
+def render_delta(tail: list[dict[str, Any]]) -> str:
+    """Render the messages a continuing session has not seen, in Hermes' own transcript style.
+
+    Same ``Role:\n<text>`` shape and same closing line as ``_format_messages_as_prompt`` so the
+    agent reads a continuation exactly as it read the first prompt; the preamble and tool bridge are
+    deliberately absent because the session already holds them.
+    """
+    blocks: list[str] = []
+    for message in tail:
+        if not isinstance(message, dict):
+            continue
+        rendered = _delta_text(message.get("content"))
+        if rendered:
+            label = _DELTA_ROLE_LABELS.get(str(message.get("role") or "").strip().lower(), "Context")
+            blocks.append(f"{label}:\n{rendered}")
+    if not blocks:
+        return ""
+    return "Conversation transcript:\n\n" + "\n\n".join(blocks) + "\n\nContinue the conversation from the latest user request."
 
 
 def tools_fingerprint(tools: list[dict[str, Any]] | None) -> str:
@@ -471,26 +546,36 @@ class SessionRecord:
     tools_fingerprint: str
     cwd: str
     generation: int
-    sent_history: tuple[tuple[str, str], ...] = ()
+    sent_history: tuple[tuple[str, str, tuple, str], ...] = ()
     last_response: str = ""
-    state: str = "ready"  # ready | in-flight | invalid | closed
+    last_tool_calls: tuple[tuple[str, str, str], ...] = ()
+    system_fingerprint: tuple[str, ...] = ()
+    state: str = "ready"  # ready | in-flight | invalid
     reason: str = ""
+
+    def reply_matches(self, text: str, calls: tuple[tuple[str, str, str], ...]) -> bool:
+        """Whether an assistant message in Hermes' history is the reply this session produced."""
+        if calls or self.last_tool_calls:
+            return tuple(calls) == tuple(self.last_tool_calls)
+        return text.strip() == self.last_response.strip()
 
     def reuse_verdict(
         self,
         *,
-        messages: tuple[tuple[str, str], ...],
+        messages: tuple[tuple[str, str, tuple, str], ...],
         model: str,
         tools_fingerprint: str,
         cwd: str,
         generation: int,
+        system_fingerprint: tuple[str, ...] = (),
     ) -> tuple[bool, str]:
         """Whether this session may answer ``messages`` as a continuation, and why not.
 
-        Conservative by design: a continuation is only the turn Hermes appends to a history this
-        session already produced — an assistant message identical to the reply it gave, plus one
-        user message. Anything else (edit, compression, branch, tool round trip, uncertainty) gets
-        a fresh session with the full history.
+        A continuation is the turn Hermes appends to a history this session already produced: the
+        assistant message the session returned (matched by tool calls when it made any, by text
+        otherwise), optionally the tool results that answer those calls, and at most one user
+        message. Everything else — edits, compression, branches, a changed system instruction or
+        tool schema, an uncertain previous turn — opens a fresh session with the full history.
         """
         if self.state != "ready":
             return False, f"state:{self.state}"
@@ -502,19 +587,43 @@ class SessionRecord:
             return False, "tools_changed"
         if cwd != self.cwd:
             return False, "cwd_changed"
+        if tuple(system_fingerprint) != self.system_fingerprint:
+            return False, "system_changed"
         if not self.sent_history:
             return False, "nothing_sent_yet"
         if tuple(messages[: len(self.sent_history)]) != self.sent_history:
             return False, "history_prefix_mismatch"
-        tail = tuple(messages[len(self.sent_history):])
-        if len(tail) != 2:
-            return False, f"unsupported_tail:{len(tail)}"
-        (role, reply), (user_role, _text) = tail
-        if role != "assistant" or reply.strip() != self.last_response.strip():
+        tail = list(messages[len(self.sent_history):])
+        if not tail:
+            return False, "no_new_messages"
+        role, text, calls, _tool_call_id = tail[0]
+        if role != "assistant":
+            return False, "missing_assistant_echo"
+        if not self.reply_matches(text, calls):
             return False, "assistant_reply_mismatch"
-        if user_role != "user":
-            return False, "tail_is_not_a_user_turn"
+        rest = tail[1:]
+        index = 0
+        while index < len(rest) and rest[index][0] == "tool":
+            if not rest[index][1].strip():
+                return False, "empty_tool_result"
+            index += 1
+        if index < len(rest):
+            if rest[index][0] != "user":
+                return False, f"unsupported_tail:{len(rest)}"
+            index += 1
+        if index != len(rest):
+            return False, f"unsupported_tail:{len(rest)}"
+        if not rest:
+            return False, "nothing_to_send"
         return True, "reuse"
+
+
+def _tool_calls_in(response_text: str) -> tuple[tuple[str, str, str], ...]:
+    """``(id, name, arguments)`` of the tool calls a raw ACP response asked for."""
+    from agent.acp_openai_bridge import extract_tool_calls_from_text
+
+    calls, _cleaned = extract_tool_calls_from_text(response_text or "")
+    return tuple((str(call.id), str(call.function.name), str(call.function.arguments)) for call in calls)
 
 
 class SessionRegistry:
@@ -529,11 +638,12 @@ class SessionRegistry:
         self,
         *,
         key: tuple[Any, ...],
-        messages: tuple[tuple[str, str], ...],
+        messages: tuple[tuple[str, str, tuple, str], ...],
         model: str,
         tools_fingerprint: str,
         cwd: str,
         generation: int,
+        system_fingerprint: tuple[str, ...] = (),
     ) -> tuple[SessionRecord | None, str]:
         """Mark a reusable session in-flight, or report why none could be used."""
         with self._lock:
@@ -541,7 +651,7 @@ class SessionRegistry:
             for record in records:
                 verdict, reason = record.reuse_verdict(
                     messages=messages, model=model, tools_fingerprint=tools_fingerprint,
-                    cwd=cwd, generation=generation,
+                    cwd=cwd, generation=generation, system_fingerprint=system_fingerprint,
                 )
                 if verdict:
                     record.state = "in-flight"
@@ -559,13 +669,16 @@ class SessionRegistry:
         tools_fingerprint: str,
         cwd: str,
         generation: int,
-        messages: tuple[tuple[str, str], ...],
+        messages: tuple[tuple[str, str, tuple, str], ...],
         response: str,
+        tool_calls: tuple[tuple[str, str, str], ...] = (),
+        system_fingerprint: tuple[str, ...] = (),
     ) -> SessionRecord:
         """Remember a freshly opened session together with the history it was given."""
         record = SessionRecord(
             session_id=session_id, model=model, tools_fingerprint=tools_fingerprint, cwd=cwd,
-            generation=generation, sent_history=messages, last_response=response, state="ready",
+            generation=generation, sent_history=messages, last_response=response,
+            last_tool_calls=tool_calls, system_fingerprint=system_fingerprint, state="ready",
         )
         with self._lock:
             records = [existing for existing in self._records.get(key, []) if existing.session_id != session_id]
@@ -574,11 +687,19 @@ class SessionRegistry:
             self._records[key] = records
         return record
 
-    def complete(self, record: SessionRecord, *, messages: tuple[tuple[str, str], ...], response: str) -> None:
-        """A continued turn finished: the session now covers ``messages`` and this reply."""
+    def complete(
+        self,
+        record: SessionRecord,
+        *,
+        messages: tuple[tuple[str, str, tuple, str], ...],
+        response: str,
+        tool_calls: tuple[tuple[str, str, str], ...] = (),
+    ) -> None:
+        """A continued turn finished cleanly: the session now covers ``messages`` and this reply."""
         with self._lock:
             record.sent_history = messages
             record.last_response = response
+            record.last_tool_calls = tool_calls
             record.state = "ready"
 
     def fail(self, record: SessionRecord, reason: str) -> None:
@@ -713,21 +834,32 @@ def client_class() -> type:
             preamble and the transcript it produced. Everything that could make that unsafe is
             rejected by ``SessionRecord.reuse_verdict`` and costs a full new session instead.
             """
-            messages = messages_fingerprint(self._request_state.messages)
+            raw_messages = list(self._request_state.messages or [])
+            messages = messages_fingerprint(raw_messages)
+            system_fp = system_fingerprint(raw_messages)
             tools_fp = tools_fingerprint(self._request_state.tools)
             model_id = str(model or "").strip()
             connection = resident_for(self)
             record, _verdict = _sessions.claim(
                 key=connection.key, messages=messages, model=model_id,
                 tools_fingerprint=tools_fp, cwd=self._acp_cwd, generation=id(connection),
+                system_fingerprint=system_fp,
             )
             if record is not None:
+                # The session already holds everything up to and including the reply it gave, so
+                # only the messages after that echo are new: tool results, then the user's turn.
+                delta = render_delta(raw_messages[len(record.sent_history) + 1:])
                 try:
-                    text, reasoning = self._continue_session(connection, record, messages, timeout_seconds=timeout_seconds)
+                    text, reasoning = self._continue_session(
+                        connection, record, delta, timeout_seconds=timeout_seconds,
+                    )
                 except BaseException as exc:
                     _sessions.fail(record, f"prompt_failed:{type(exc).__name__}")
                     raise
-                _sessions.complete(record, messages=messages, response=text)
+                # Only a completed answer may advance what the session is considered to hold.
+                _sessions.complete(
+                    record, messages=messages, response=text, tool_calls=_tool_calls_in(text),
+                )
                 return text, reasoning
 
             text, reasoning = super()._run_prompt(prompt_text, timeout_seconds=timeout_seconds, model=model, **kwargs)
@@ -735,7 +867,8 @@ def client_class() -> type:
                 _sessions.register(
                     key=connection.key, session_id=session_id, model=model_id,
                     tools_fingerprint=tools_fp, cwd=self._acp_cwd, generation=id(connection),
-                    messages=messages, response=text,
+                    messages=messages, response=text, tool_calls=_tool_calls_in(text),
+                    system_fingerprint=system_fp,
                 )
             return text, reasoning
 
@@ -743,18 +876,18 @@ def client_class() -> type:
             self,
             connection: Any,
             record: SessionRecord,
-            messages: tuple[tuple[str, str], ...],
+            delta: str,
             *,
             timeout_seconds: float,
         ) -> tuple[str, str]:
-            """Send just the new user message to an existing session and collect its answer."""
+            """Send only the not-yet-seen messages to an existing session and collect its answer."""
             deadline = time.monotonic() + timeout_seconds
             text_parts: list[str] = []
             reasoning_parts: list[str] = []
             with connection.turn(deadline):
                 connection.request(
                     "session/prompt",
-                    {"sessionId": record.session_id, "prompt": [{"type": "text", "text": messages[-1][1]}]},
+                    {"sessionId": record.session_id, "prompt": [{"type": "text", "text": delta}]},
                     deadline=deadline,
                     text_parts=text_parts,
                     reasoning_parts=reasoning_parts,

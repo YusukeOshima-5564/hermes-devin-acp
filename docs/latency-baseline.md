@@ -166,3 +166,48 @@ mark it invalid. Every reason is a named string, so the diagnostics and the tabl
 Two things this deliberately does not do: it never sends the full history into an existing session,
 and it never guesses conversation identity from a shared prefix alone — the reply the session
 actually produced has to match what Hermes now holds.
+
+## ACP-04: what a continued turn actually sends
+
+A continuation carries only what the session has not seen. Concretely, from the history Hermes
+hands over, the delta is the messages *after* the assistant reply the session produced:
+
+| message in the tail | sent? | why |
+|---|---|---|
+| the assistant reply the session gave | **no** | the session produced it; re-sending would duplicate it |
+| tool results answering its tool calls | **yes** | the session never saw the outcome |
+| the user's next turn | **yes** | it is the request |
+| anything else | — | refused; a fresh session gets the full history |
+
+The assistant echo is matched by **tool call ids** when the turn made calls (id, name, arguments),
+and by exact text otherwise. That pairing is what keeps a tool round trip safe: a result whose call
+id does not match the call the session made drops the session instead of guessing.
+
+The delta is rendered in Hermes' own transcript style (`Tool:\n…`, `User:\n…`, same closing line)
+by a local copy of that renderer; `test_the_delta_renders_like_hermes_own_transcript` pins it against
+`_format_messages_as_prompt` from the real checkout, so a drift upstream fails a test rather than
+quietly changing what the agent reads.
+
+### Measured effect on the wire
+
+Same three-turn conversation, 200-character messages, one run of
+`pytest -q tests/test_acp_sessions.py -s -k sends_less`:
+
+```
+prompt bytes: reuse=765 stateless=3975
+```
+
+The continued session received ~81% fewer prompt bytes. That is one run of a deterministic
+comparison (the test asserts reuse < stateless), not a distribution: the numbers move with message
+sizes, and they measure payload, not Devin's processing.
+
+### Equivalence, tested by counting deliveries
+
+`test_every_user_message_and_tool_result_arrives_exactly_once` runs a tool round trip and a third
+turn, then counts substrings across every prompt the session received: each user message and each
+tool result appears exactly once, and the assistant's own output appears **zero** times. That is the
+claim this issue makes — the session saw the same content, not less and not twice.
+
+Refusal reasons added here: `system_changed` (a dynamic system instruction), `missing_assistant_echo`,
+`empty_tool_result`, `nothing_to_send`, `no_new_messages`, and `unsupported_tail:<n>` narrowed to
+"more than tool results plus one user turn".

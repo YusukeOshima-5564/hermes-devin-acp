@@ -90,16 +90,18 @@ def _control(name: str, default: str = "") -> str:
     """A knob a *running* process can see change: env is fixed at spawn, this file is not.
 
     ``FAKE_DEVIN_CONTROL`` points at a JSON file; ``{"prompt_error": "rpc"}`` applies to the next
-    prompt. Used by tests that need to fail one turn and recover on the next in the same process.
+    prompt. A readable file is authoritative — a missing key means the knob is off, not "fall back
+    to the environment", so a test can turn a fault back off mid-process.
     """
     path = os.environ.get("FAKE_DEVIN_CONTROL")
     if not path:
         return default
     try:
         with open(path, encoding="utf-8") as handle:
-            return str(json.load(handle).get(name, default))
+            data = json.load(handle)
     except (OSError, ValueError):
         return default
+    return str(data.get(name, "")) if isinstance(data, dict) else default
 
 
 def _log(entry: dict) -> None:
@@ -239,6 +241,7 @@ def _acp(argv: list[str]) -> int:
         elif method == "session/prompt":
             # Read per prompt: a resident process cannot see an env change, a control file it can.
             prompt_error = _control("prompt_error", os.environ.get("FAKE_DEVIN_PROMPT_ERROR", "").strip())
+            tool_call = _control("tool_call", tool_call)
             prompt_text = " ".join(str(p.get("text") or "") for p in params.get("prompt") or [] if isinstance(p, dict))
             _log({"prompt": prompt_text, "model": model, "pid": pid, "t": time.time(),
                   "sessionId": params.get("sessionId") or session_id})
