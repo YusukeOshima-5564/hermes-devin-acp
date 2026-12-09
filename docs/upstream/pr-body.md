@@ -12,11 +12,13 @@ feat: opt-in resident ACP transport and session continuation
 
 ## Summary
 
-I hit the per-turn overhead below while using the provider and fixed it for my own
-use; this PR offers it upstream in case it is useful. Every turn currently pays for
-a fresh `devin acp` process, an `initialize` handshake, a new session, and the whole
-transcript. The change adds three things, all opt-in, so the default path is
-unchanged:
+Thanks for the provider — I've been using it daily. I kept running into the per-turn
+overhead below and ended up fixing it for my own use; this PR just offers it in case
+it's useful to you too, and it's perfectly fine to leave it in my fork instead.
+
+Every turn currently pays for a fresh `devin acp` process, an `initialize` handshake,
+a new session, and the whole transcript. The change adds three things, all opt-in, so
+the default path is unchanged:
 
 1. **Resident transport** (`HERMES_DEVIN_ACP_RESIDENT=1`): one process per
    (command, args, cwd, auth) key, `initialize` once, a session per turn. Bounded
@@ -88,8 +90,9 @@ feat: オプトインの常駐ACPトランスポートとセッション継続
 
 ### 概要
 
-利用中に下記のターン毎のオーバーヘッドに困り、自分のために直したものです。
-お役に立つならと思い上流にも提案しています。現状は毎ターン、新しい `devin acp`
+プロバイダを毎日使わせていただいています。下記のターン毎のオーバーヘッドが
+気になって自分のために直したもので、よかったら使っていただけるかと思い提案して
+います（フォークに置いたままで構いません）。現状は毎ターン、新しい `devin acp`
 プロセス・`initialize` ハンドシェイク・新規セッション・全会話履歴の送信を
 払っています。3点を追加します（すべてオプトインで、既定経路は不変）。
 
