@@ -8,10 +8,8 @@ ACP round trip through Hermes' own client against ``tests/fake_devin.py``.
 from __future__ import annotations
 
 import dataclasses
-import importlib
 import json
 import os
-import shutil
 import sys
 import warnings
 
@@ -20,7 +18,6 @@ import pytest
 from tests.conftest import (
     HERMES_ACP_CLIENT_ATTRIBUTES,
     HERMES_PROFILE_FIELDS,
-    PLUGIN_DIR,
 )
 from tests.fake_devin import MODEL_IDS, PICKER_IDS
 
@@ -34,22 +31,6 @@ def _norm(path) -> str:
     (``devin.CMD``) rather than the name written to disk (``devin.cmd``).
     """
     return os.path.normcase(str(path))
-
-
-@pytest.fixture
-def hermes_home(tmp_path, monkeypatch):
-    home = tmp_path / "hermes-home"
-    shutil.copytree(PLUGIN_DIR, home / "plugins" / "model-providers" / "devin-acp")
-    monkeypatch.setenv("HERMES_HOME", str(home))
-    monkeypatch.delenv("HERMES_PROFILE", raising=False)
-    for name in [m for m in sys.modules if m == "providers" or m.startswith("providers.")]:
-        monkeypatch.delitem(sys.modules, name)
-    return home
-
-
-@pytest.fixture
-def providers(hermes_home):
-    return importlib.import_module("providers")
 
 
 def test_strict_stubs_match_real_hermes_classes():

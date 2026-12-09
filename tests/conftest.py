@@ -13,9 +13,11 @@ Two ways to load the plugin:
 
 from __future__ import annotations
 
+import importlib
 import importlib.util
 import os
 import shlex
+import shutil
 import sys
 import types
 from pathlib import Path
@@ -210,6 +212,24 @@ def hermes_root() -> Path:
     if str(root) not in sys.path:
         sys.path.insert(0, str(root))
     return root
+
+
+@pytest.fixture
+def hermes_home(tmp_path, monkeypatch):
+    """A throwaway HERMES_HOME holding this plugin, so Hermes' own discovery finds it."""
+    home = tmp_path / "hermes-home"
+    shutil.copytree(PLUGIN_DIR, home / "plugins" / "model-providers" / "devin-acp")
+    monkeypatch.setenv("HERMES_HOME", str(home))
+    monkeypatch.delenv("HERMES_PROFILE", raising=False)
+    for name in [m for m in sys.modules if m == "providers" or m.startswith("providers.")]:
+        monkeypatch.delitem(sys.modules, name)
+    return home
+
+
+@pytest.fixture
+def providers(hermes_home):
+    """Hermes' provider registry, loaded from ``hermes_home``."""
+    return importlib.import_module("providers")
 
 
 def _write_cli_launcher(bin_dir: Path) -> Path:
