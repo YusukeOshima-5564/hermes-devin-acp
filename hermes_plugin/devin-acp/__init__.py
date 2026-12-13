@@ -49,7 +49,12 @@ AUTO_APPROVE_SETTING = "auto_approve_permissions"
 #: Permission request kinds Hermes may approve on Devin's behalf.
 PERMISSION_KINDS: tuple[str, ...] = ("execute", "edit", "read")
 #: ``plugins.entries.<id>.settings`` — the loader keys the entry by manifest key or name.
-PLUGIN_SETTING_IDS: tuple[str, ...] = ("devin-acp", "hermes-devin-acp")
+# How Hermes keys this plugin's ``plugins.entries`` block depends on how it was installed:
+# ``model-providers/devin-acp`` is the install-path form a profile ends up with, the bare names are
+# what the manifest and ``hermes plugins config`` use. All of them are read, in this order.
+PLUGIN_SETTING_IDS: tuple[str, ...] = (
+    "devin-acp", "hermes-devin-acp", "model-providers/devin-acp",
+)
 CLI_TIMEOUT_SECONDS = 8.0
 CATALOG_TTL_SECONDS = 300.0
 
