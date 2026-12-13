@@ -14,6 +14,7 @@ import contextlib
 import hashlib
 import itertools
 import json
+import logging
 import os
 import queue
 import re
@@ -22,12 +23,14 @@ import subprocess
 import threading
 import time
 from dataclasses import dataclass, field
+from types import SimpleNamespace
 from typing import Any
 
 from providers import register_provider
 from providers.base import ProviderProfile
 
 PROVIDER_ID = "devin-acp"
+logger = logging.getLogger(__name__)
 DEFAULT_COMMAND = "devin"
 DEFAULT_ARGS: tuple[str, ...] = ("acp",)
 COMMAND_ENV_VARS: tuple[str, ...] = ("HERMES_DEVIN_ACP_COMMAND", "DEVIN_CLI_PATH")
@@ -860,12 +863,138 @@ def _state_is_unknown(exc: BaseException) -> bool:
     return False
 
 
+_TOOL_CALL_ANY_RE = re.compile(r"<tool_call>\s*(.*?)\s*</tool_call>", re.DOTALL)
+_NAME_THEN_JSON_RE = re.compile(r"^\s*([A-Za-z_][\w.\-]*)\s*(\{.*\})\s*$", re.DOTALL)
+_ARGUMENT_KEYS = ("arguments", "args", "parameters", "input", "params")
+_NAME_KEYS = ("name", "tool", "tool_name", "function_name")
+
+
+def _tolerant_call_parts(payload: str) -> tuple[str, str] | None:
+    """``(name, arguments json)`` from one block body Hermes' parser would reject."""
+    text = (payload or "").strip()
+    if not text:
+        return None
+    try:
+        parsed = json.loads(text)
+    except Exception:  # noqa: BLE001 - not JSON: the ``name {json}`` shape is tried below
+        parsed = None
+    if isinstance(parsed, dict):
+        nested = parsed.get("function")
+        container = nested if isinstance(nested, dict) else parsed
+        name = next((container[key] for key in _NAME_KEYS if isinstance(container.get(key), str)), "")
+        if str(name).strip():
+            raw_args: Any = next((container[key] for key in _ARGUMENT_KEYS if key in container), {})
+            if isinstance(raw_args, str):
+                stripped = raw_args.strip()
+                if not stripped:
+                    raw_args = {}
+                else:
+                    try:
+                        raw_args = json.loads(stripped)
+                    except Exception:  # noqa: BLE001 - pass the string through as the arguments
+                        return str(name).strip(), stripped
+            return str(name).strip(), json.dumps(raw_args, ensure_ascii=False)
+    named = _NAME_THEN_JSON_RE.match(text)
+    if named:
+        try:
+            return named.group(1), json.dumps(json.loads(named.group(2)), ensure_ascii=False)
+        except Exception:  # noqa: BLE001 - malformed arguments: leave it unparsed
+            return None
+    return None
+
+
+def _openai_tool_call(call_id: str, name: str, arguments: str) -> Any:
+    """Hermes' own tool-call object when its bridge is importable, an equivalent stand-in otherwise."""
+    try:
+        from agent.acp_openai_bridge import build_openai_tool_call
+
+        return build_openai_tool_call(call_id=call_id, name=name, arguments=arguments)
+    except Exception:  # noqa: BLE001 - a strict test double may shadow ``agent``; the fields are the contract
+        return SimpleNamespace(id=call_id, call_id=call_id, response_item_id=None, type="function",
+                               function=SimpleNamespace(name=name, arguments=arguments))
+
+
+def tolerant_tool_calls(response_text: str) -> tuple[list[Any], str, int]:
+    """Calls from ``<tool_call>`` blocks Hermes' parser drops, the text without them, and the drop count.
+
+    Hermes' ``extract_tool_calls_from_text`` only reads ``{"function": {"name": …}}`` and returns zero
+    calls — silently — for every other shape. A model writing ``{"name": …, "arguments": …}`` then sees
+    nothing happen and reports its own call as skipped, with no trace in the log. This reads the block
+    bodies tolerantly; a body that still does not parse is counted and left in the text, because
+    removing it would hide the evidence.
+    """
+    text = response_text or ""
+    calls: list[Any] = []
+    spans: list[tuple[int, int]] = []
+    unparsed = 0
+    for match in _TOOL_CALL_ANY_RE.finditer(text):
+        parts = _tolerant_call_parts(match.group(1))
+        if parts is None:
+            unparsed += 1
+            continue
+        name, arguments = parts
+        calls.append(_openai_tool_call(f"acp_call_{len(calls) + 1}", name, arguments))
+        spans.append((match.start(), match.end()))
+    if not spans:
+        return calls, text, unparsed
+    parts_out: list[str] = []
+    cursor = 0
+    for start, end in spans:
+        if cursor < start:
+            parts_out.append(text[cursor:start])
+        cursor = end
+    parts_out.append(text[cursor:])
+    cleaned = "\n".join(part.strip() for part in parts_out if part and part.strip()).strip()
+    return calls, cleaned, unparsed
+
+
 def _tool_calls_in(response_text: str) -> tuple[tuple[str, str, str], ...]:
-    """``(id, name, arguments)`` of the tool calls a raw ACP response asked for."""
+    """``(id, name, arguments)`` of the tool calls a raw ACP response asked for.
+
+    Hermes' parser first (it is the contract); the tolerant reader covers the shapes it drops.
+    """
     from agent.acp_openai_bridge import extract_tool_calls_from_text
 
     calls, _cleaned = extract_tool_calls_from_text(response_text or "")
+    if not calls:
+        tolerated, _text, _unparsed = tolerant_tool_calls(response_text or "")
+        calls = tolerated
     return tuple((str(call.id), str(call.function.name), str(call.function.arguments)) for call in calls)
+
+
+def _repair_tool_calls(completion: Any, raw_response: str = "") -> Any:
+    """Attach tool calls Hermes' parser dropped, and warn rather than swallow them.
+
+    The buffered path builds the assistant message from ``extract_tool_calls_from_text``, which reads
+    only ``{"function": {"name": …}}``. A near-miss shape therefore reaches the model as plain text with
+    no call, so the tool never runs and nothing is logged. Repaired calls are stripped from the content
+    so the raw JSON is not shown twice.
+    """
+    try:
+        message = completion.choices[0].message
+    except Exception:  # noqa: BLE001 - an unexpected shape is left exactly as Hermes built it
+        return completion
+    if getattr(message, "tool_calls", None):
+        return completion
+    content = getattr(message, "content", "") or ""
+    # Hermes strips every ``<tool_call>`` block it scanned, parsed or not, so the raw response is the
+    # only place a dropped block still exists.
+    source = content if "<tool_call>" in content else (raw_response or "")
+    if "<tool_call>" not in source:
+        return completion
+    calls, cleaned, unparsed = tolerant_tool_calls(source)
+    if calls:
+        message.content = cleaned
+        message.tool_calls = calls
+        completion.choices[0].finish_reason = "tool_calls"
+        logger.warning(
+            "Recovered %d tool call(s) from <tool_call> blocks Hermes' parser could not read; "
+            "the model used a shape other than {\"function\": {\"name\": …}}.", len(calls))
+    if unparsed:
+        logger.warning(
+            "Dropped %d <tool_call> block(s) that are not a JSON tool call; the model's tool call did "
+            "not run. First block: %s", unparsed, source[:200])
+    return completion
 
 
 class SessionRegistry:
@@ -991,6 +1120,7 @@ class _RequestState(threading.local):
     tools: list[dict[str, Any]] | None = None
     created_session: str = ""
     on_update: Any = None
+    raw_response: str = ""
 
 
 _client_class: type | None = None
@@ -1050,19 +1180,29 @@ def client_class() -> type:
         ) -> tuple[str, str]:
             self._request_state.model = str(model or "").strip()
             self._request_state.created_session = ""
+            self._request_state.raw_response = ""
+
+            def remember(result: tuple[str, str]) -> tuple[str, str]:
+                # Hermes strips every <tool_call> block it scanned, parsed or not; the raw text is the
+                # only copy of a call it dropped, so _repair_tool_calls needs it.
+                self._request_state.raw_response = str(result[0] or "")
+                return result
+
             try:
                 if not resident_enabled():
-                    return super()._run_prompt(prompt_text, timeout_seconds=timeout_seconds, model=model, **kwargs)
+                    return remember(super()._run_prompt(prompt_text, timeout_seconds=timeout_seconds, model=model, **kwargs))
                 if not session_reuse_enabled():
                     connection = resident_for(self)
                     try:
-                        return super()._run_prompt(
+                        return remember(super()._run_prompt(
                             prompt_text, timeout_seconds=timeout_seconds, model=model, **kwargs,
-                        )
+                        ))
                     except BaseException as exc:
                         self._recover(connection, exc, self._request_state.created_session)
                         raise
-                return self._run_prompt_with_sessions(prompt_text, timeout_seconds=timeout_seconds, model=model, **kwargs)
+                return remember(
+                    self._run_prompt_with_sessions(
+                        prompt_text, timeout_seconds=timeout_seconds, model=model, **kwargs))
             finally:
                 self._request_state.model = ""
 
@@ -1104,7 +1244,9 @@ def client_class() -> type:
             try:
                 if kwargs.get("stream") and resident_enabled():
                     return self._stream_completion(messages=messages or [], tools=tools, **kwargs)
-                return super()._create_chat_completion(messages=messages, tools=tools, **kwargs)
+                return _repair_tool_calls(
+                    super()._create_chat_completion(messages=messages, tools=tools, **kwargs),
+                    self._request_state.raw_response)
             finally:
                 self._request_state.messages = None
                 self._request_state.tools = None

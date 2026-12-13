@@ -40,6 +40,13 @@ provider behaves exactly as 0.3.2 did.
 
 ### Fixed
 
+- A `<tool_call>` block whose body is not shaped `{"function": {"name": …}}` used to
+  be stripped from the response with no call and no message, so the tool never ran
+  and the model reported its own call as skipped. The near-miss shapes
+  (`{"name", "arguments"}`, `{"tool", "parameters"}`, `{"name", "args"}`, a JSON
+  string of arguments, `name {json}`) are now read, and a block that still cannot
+  be parsed is logged as a warning instead of vanishing. The buffered and streamed
+  paths both go through it.
 - A turn whose outcome is unknown (timeout, crash, cancellation) is never retried:
   the turn is cancelled, its session invalidated and the process retired, so the
   next turn starts clean and an old session id is never reused.

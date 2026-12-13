@@ -186,6 +186,14 @@ Hermes' provider setup reports the same login state from `devin auth status`.
 — run `hermes update`. If Hermes lives outside `$HERMES_HOME/hermes-agent`, set
 `HERMES_AGENT_ROOT` before installing.
 
+**A tool call silently does not run, and the answer says it was skipped** — the
+model wrote a `<tool_call>` body in a shape the parser does not read (anything but
+`{"function": {"name": …}}`). The provider now reads the near-miss shapes and logs
+a warning naming any block it still had to drop; look for `Recovered … tool call(s)`
+or `Dropped … <tool_call> block(s)` in `agent.log`. A call to a tool name that does
+not exist (`webfetch`, `skill`, `todo_write`) is a different problem: the model is
+reaching for a name outside the tool list it was given.
+
 **`Devin ACP does not offer model '<id>'; using the session default`** — the id
 reached the CLI but the ACP server does not serve it. Family ids and slugs
 (`swe-2-1`, `swe-2.1`) are rejected; a variant id works (`swe-2-1-medium`,
