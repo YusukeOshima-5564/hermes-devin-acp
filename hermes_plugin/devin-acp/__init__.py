@@ -11,6 +11,7 @@ from __future__ import annotations
 import atexit
 import collections
 import contextlib
+import datetime
 import hashlib
 import itertools
 import json
@@ -23,6 +24,7 @@ import subprocess
 import threading
 import time
 from dataclasses import dataclass, field
+from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
 
@@ -906,6 +908,39 @@ def _tolerant_call_parts(payload: str) -> tuple[str, str] | None:
 _TOOL_SPECS_PREFIX = '[{"name"'
 
 
+DUMP_DIR_ENV_VAR = "HERMES_DEVIN_ACP_DUMP"
+
+
+def dump_turn(prompt_text: str, response_text: str, *, model: str, tools: Any) -> None:
+    """Write one turn's prompt and raw response under ``HERMES_DEVIN_ACP_DUMP`` when it is set.
+
+    Off by default and never automatic: the prompt carries the whole conversation, so this is a
+    deliberate debugging step, not telemetry. A prompt+response pair is the only way to tell "the
+    model never wrote a tool call" from "the call was dropped somewhere".
+    """
+    directory = str(os.getenv(DUMP_DIR_ENV_VAR, "") or "").strip()
+    if not directory:
+        return
+    try:
+        target = Path(directory)
+        target.mkdir(parents=True, exist_ok=True)
+        stamp = time.strftime("%Y%m%dT%H%M%S", time.localtime())
+        counter = len(list(target.glob(f"prompt-{stamp}-*.txt")))
+        (target / f"prompt-{stamp}-{counter}.txt").write_text(prompt_text or "", encoding="utf-8")
+        record = {
+            "at": datetime.datetime.now().isoformat(timespec="seconds"),
+            "model": model,
+            "tool_count": len(tools or []) if isinstance(tools, list) else 0,
+            "prompt_chars": len(prompt_text or ""),
+            "has_tool_call_block": "<tool_call>" in (response_text or ""),
+            "response": response_text or "",
+        }
+        with (target / "turns.jsonl").open("a", encoding="utf-8") as handle:
+            handle.write(json.dumps(record, ensure_ascii=False) + "\n")
+    except Exception as exc:  # noqa: BLE001 - diagnostics must never fail a turn
+        logger.warning("Could not write the %s dump: %s", DUMP_DIR_ENV_VAR, exc)
+
+
 def align_tool_instruction(prompt_text: str) -> str:
     """Make the shape the model reads match the shape it must emit.
 
@@ -1227,6 +1262,8 @@ def client_class() -> type:
                 # Hermes strips every <tool_call> block it scanned, parsed or not; the raw text is the
                 # only copy of a call it dropped, so _repair_tool_calls needs it.
                 self._request_state.raw_response = str(result[0] or "")
+                dump_turn(prompt_text, self._request_state.raw_response,
+                          model=self._request_state.model, tools=self._request_state.tools)
                 return result
 
             try:
