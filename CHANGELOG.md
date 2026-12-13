@@ -40,6 +40,14 @@ provider behaves exactly as 0.3.2 did.
 
 ### Fixed
 
+- The tool section of the prompt now shows the schemas in the shape the model has
+  to emit. Hermes renders `[{"name": …, "description": …, "parameters": …}]` while
+  its own instruction two lines above demands `id/type/function{name,arguments}`; a
+  model copying what it reads wrote `{"name": …, "arguments": …}`, which the parser
+  read as zero calls. The list is re-rendered inside a `function` wrapper, the exact
+  tool names are spelled out, and a copyable example is included — measured on the
+  acptest profile, where the same conversation called an invented `skill` tool
+  before this and `terminal` after.
 - A `<tool_call>` block whose body is not shaped `{"function": {"name": …}}` used to
   be stripped from the response with no call and no message, so the tool never ran
   and the model reported its own call as skipped. The near-miss shapes

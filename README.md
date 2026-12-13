@@ -186,6 +186,13 @@ Hermes' provider setup reports the same login state from `devin auth status`.
 — run `hermes update`. If Hermes lives outside `$HERMES_HOME/hermes-agent`, set
 `HERMES_AGENT_ROOT` before installing.
 
+**The model calls a tool that does not exist, or calls nothing at all** — the tool
+section used to show the schemas without the `function` wrapper its own instruction
+demanded, so models copied the shape they saw. It is now rendered in the output
+shape with the exact names listed. If a name still looks invented (`skill`,
+`todo_write`, `webfetch`), it is not in the list the model was given: Hermes answers
+`Tool '…' does not exist` and the call never runs.
+
 **A tool call silently does not run, and the answer says it was skipped** — the
 model wrote a `<tool_call>` body in a shape the parser does not read (anything but
 `{"function": {"name": …}}`). The provider now reads the near-miss shapes and logs

@@ -167,8 +167,11 @@ def _acp(argv: list[str]) -> int:
 
     def _log_in(raw: str, msg: dict) -> None:
         params = msg.get("params") or {}
+        prompt = params.get("prompt") or []
+        head = str(prompt[0].get("text", ""))[:1200] if prompt and isinstance(prompt[0], dict) else ""
         _log({"kind": "rpc_in", "t": time.time(), "pid": pid, "rid": msg.get("id"), "method": msg.get("method"),
-              "bytes": len(raw.encode("utf-8")), "sessionId": params.get("sessionId") or session_id})
+              "bytes": len(raw.encode("utf-8")), "sessionId": params.get("sessionId") or session_id,
+              "prompt_head": head})
 
     def _await_cancelable(seconds: float) -> dict | None:
         """Wait up to ``seconds``; return the cancel params if ``session/cancel`` arrives first."""

@@ -903,6 +903,46 @@ def _tolerant_call_parts(payload: str) -> tuple[str, str] | None:
     return None
 
 
+_TOOL_SPECS_PREFIX = '[{"name"'
+
+
+def align_tool_instruction(prompt_text: str) -> str:
+    """Make the shape the model reads match the shape it must emit.
+
+    Hermes renders the tool specs as ``[{"name": …, "description": …, "parameters": …}]`` while the
+    instruction two lines above demands ``id/type/function{name,arguments}``. A model copying what it
+    sees writes ``{"name": …, "arguments": …}``, which Hermes' parser reads as zero calls — and it
+    strips the block anyway, so the call vanishes. The list is re-rendered in the output shape and the
+    exact names are spelled out, so the common case stops happening; ``tolerant_tool_calls`` remains
+    as the net for models that copy the old shape anyway.
+    """
+    if not isinstance(prompt_text, str) or _TOOL_SPECS_PREFIX not in prompt_text:
+        return prompt_text
+    start = prompt_text.index(_TOOL_SPECS_PREFIX)
+    end = prompt_text.find("\n", start)
+    if end == -1:
+        end = len(prompt_text)
+    try:
+        specs = json.loads(prompt_text[start:end])
+    except Exception:  # noqa: BLE001 - not the section this expects; leave the prompt alone
+        return prompt_text
+    if not isinstance(specs, list):
+        return prompt_text
+    entries = [spec for spec in specs if isinstance(spec, dict) and str(spec.get("name") or "").strip()]
+    if not entries:
+        return prompt_text
+    names = [str(spec["name"]).strip() for spec in entries]
+    wrapped = [{"type": "function", "function": spec} for spec in entries]
+    aligned = (
+        "Tool names — call exactly one of these, spelled exactly as written: " + ", ".join(names) + "\n"
+        "The schemas below are already in the shape your <tool_call> body must use, so copy it:\n"
+        + json.dumps(wrapped, ensure_ascii=False) + "\n"
+        'Example: <tool_call>{"function": {"name": "' + names[0]
+        + '", "arguments": {"<argument>": "<value>"}}}</tool_call>'
+    )
+    return prompt_text[:start] + aligned + prompt_text[end:]
+
+
 def _openai_tool_call(call_id: str, name: str, arguments: str) -> Any:
     """Hermes' own tool-call object when its bridge is importable, an equivalent stand-in otherwise."""
     try:
@@ -1181,6 +1221,7 @@ def client_class() -> type:
             self._request_state.model = str(model or "").strip()
             self._request_state.created_session = ""
             self._request_state.raw_response = ""
+            prompt_text = align_tool_instruction(prompt_text)
 
             def remember(result: tuple[str, str]) -> tuple[str, str]:
                 # Hermes strips every <tool_call> block it scanned, parsed or not; the raw text is the
